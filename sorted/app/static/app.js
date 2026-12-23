@@ -434,6 +434,14 @@ async function uploadAudioForParse(blob, mimeType) {
   }
 }
 
+function pickRecorderMimeType() {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+    return "";
+  }
+  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/aac"];
+  return candidates.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+}
+
 async function toggleRecording() {
   const micBtn = el("micBtn");
   const hint = el("captureHint");
@@ -443,17 +451,23 @@ async function toggleRecording() {
     return;
   }
 
-  // Fallback to native mobile audio recorder over local HTTP or restricted iframes
+  // Fallback on plain local HTTP: native audio recorder on Android, keyboard mic hint on iOS
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    el("audioFileInput").click();
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+    if (isIOS) {
+      el("captureInput").focus();
+      showToast("Voice button needs HTTPS (Nabu Casa) — or tap your keyboard mic.");
+    } else {
+      el("audioFileInput").click();
+    }
     return;
   }
 
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
     state.audioChunks = [];
-    const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
-    const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    const preferredMime = pickRecorderMimeType();
+    const recorder = new MediaRecorder(stream, preferredMime ? { mimeType: preferredMime } : undefined);
     state.mediaRecorder = recorder;
     state.isRecording = true;
     micBtn.classList.add("is-recording");
@@ -468,16 +482,26 @@ async function toggleRecording() {
       micBtn.classList.remove("is-recording");
       stream.getTracks().forEach((t) => t.stop());
 
-      const blob = new Blob(state.audioChunks, { type: recorder.mimeType || "audio/webm" });
-      await uploadAudioForParse(blob, blob.type || "audio/webm");
+      const resolvedMime = recorder.mimeType || preferredMime || "audio/mp4";
+      const blob = new Blob(state.audioChunks, { type: resolvedMime });
+      await uploadAudioForParse(blob, resolvedMime);
     };
 
     recorder.start();
   } catch (err) {
     state.isRecording = false;
     micBtn.classList.remove("is-recording");
-    // HA Ingress iframes or WebView policies may block getUserMedia; use native recorder
-    el("audioFileInput").click();
+    if (err && (err.name === "NotAllowedError" || err.name === "PermissionDeniedError")) {
+      showToast("Allow Microphone access for Home Assistant in your phone settings (or use your keyboard mic).");
+      return;
+    }
+    const isIOS = /iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+    if (isIOS) {
+      el("captureInput").focus();
+      showToast("Voice button unavailable — tap your keyboard mic to dictate.");
+    } else {
+      el("audioFileInput").click();
+    }
   }
 }
 
