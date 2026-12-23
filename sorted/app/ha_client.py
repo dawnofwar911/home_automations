@@ -7,13 +7,13 @@ import json
 import logging
 import re
 from datetime import datetime
-from typing import Any
+from typing import Any, Callable
 
 import aiohttp
 
 from .config import AppConfig
 from .db import Database
-from .llm import parse_capture
+from .llm import _fallback_parse, parse_capture
 
 logger = logging.getLogger("sorted.ha")
 
@@ -408,8 +408,6 @@ class HAClient:
                         current_member_name=existing["assigned_to_name"],
                     )
                 else:
-                    from .llm import _fallback_parse
-
                     parsed = _fallback_parse(clean_reply, db.list_members(), ref_now)
                 target_due = str(parsed.get("due_at") or "").strip()
                 if not target_due:
@@ -458,8 +456,92 @@ class HAClient:
             )
         return updated
 
-    async def run_websocket_listener(self, db: Database, stop_event: asyncio.Event) -> None:
-        """Listen for mobile_app_notification_action events over Supervisor WS."""
+    async def handle_assist_capture(
+        self,
+        event_data: dict[str, Any],
+        db: Database,
+        *,
+        now_local: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Create and optionally hand off a task triggered by HA Assist `sorted_capture` event."""
+        text = str(event_data.get("text") or "").strip()
+        if not text:
+            return None
+
+        members = db.list_members()
+        if not members:
+            return None
+
+        creator: dict[str, Any] | None = None
+        raw_created_by = str(event_data.get("created_by") or "").strip()
+        if raw_created_by:
+            creator = db.find_member_by_ha_identity(raw_created_by)
+
+        if not creator:
+            raw_user_id = str(event_data.get("user_id") or "").strip()
+            if raw_user_id and self.is_ha_mode:
+                discovered = await self.discover_entities()
+                for person in discovered.get("persons") or []:
+                    if person.get("user_id") == raw_user_id:
+                        creator = db.find_member_by_ha_identity(person.get("name"))
+                        if creator:
+                            break
+
+        if not creator:
+            creator = members[0]
+
+        ref_now = now_local or datetime.now().astimezone()
+        if self._session is not None and self.config.gemini_api_key:
+            parsed = await parse_capture(
+                text=text,
+                audio_base64=None,
+                audio_mime=None,
+                members=members,
+                now_local=ref_now,
+                config=self.config,
+                session=self._session,
+                current_member_name=creator["name"],
+            )
+        else:
+            parsed = _fallback_parse(text, members, ref_now, current_member=creator)
+
+        assigned_to_id = int(parsed.get("assigned_to_id") or creator["id"])
+        assignee = db.get_member(assigned_to_id) or creator
+        task = db.create_task(
+            title=str(parsed.get("title") or text),
+            notes=str(parsed.get("notes") or ""),
+            location=str(parsed.get("location") or ""),
+            created_by=creator["id"],
+            assigned_to=assignee["id"],
+            due_at=parsed.get("due_at"),
+            all_day=bool(parsed.get("all_day", False)),
+        )
+
+        if assignee["id"] != creator["id"]:
+            await self.send_task_handoff(db, task, assignee, creator)
+            confirm_msg = f"Handed off '{task['title']}' to {assignee['name']}"
+        else:
+            confirm_msg = f"Added to For Me: {task['title']}"
+
+        await self._send_raw_notification(
+            db=db,
+            member=creator,
+            task_id=task["id"],
+            kind="status_update",
+            title="Sorted via Assist",
+            message=confirm_msg,
+            actions=[],
+            tag=f"sorted-assist-{task['id']}",
+        )
+        return task
+
+    async def run_websocket_listener(
+        self,
+        db: Database,
+        stop_event: asyncio.Event,
+        get_now_local: Callable[[], datetime] | None = None,
+    ) -> None:
+        """Listen for notification actions and HA Assist `sorted_capture` events."""
         if not self.is_ha_mode or not self._session:
             return
 
@@ -491,7 +573,7 @@ class HAClient:
                                 {"type": "auth", "access_token": self.config.supervisor_token}
                             )
                         elif msg_type == "auth_ok":
-                            logger.info("Authenticated to HA WebSocket; subscribing to notification actions.")
+                            logger.info("Authenticated to HA WebSocket; subscribing to notification and Assist events.")
                             await ws.send_json(
                                 {
                                     "id": 1,
@@ -499,11 +581,38 @@ class HAClient:
                                     "event_type": "mobile_app_notification_action",
                                 }
                             )
+                            await ws.send_json(
+                                {
+                                    "id": 2,
+                                    "type": "subscribe_events",
+                                    "event_type": "sorted_capture",
+                                }
+                            )
                         elif msg_type == "auth_invalid":
                             logger.error("HA WebSocket authentication failed: %s", data.get("message"))
                             return
                         elif msg_type == "event":
-                            event_data = (data.get("event") or {}).get("data") or {}
+                            event_obj = data.get("event") or {}
+                            event_type = event_obj.get("event_type")
+                            event_data = dict(event_obj.get("data") or {})
+                            now_val = get_now_local() if get_now_local else None
+
+                            if event_type == "sorted_capture":
+                                if not event_data.get("user_id"):
+                                    ctx_user = (event_obj.get("context") or {}).get("user_id")
+                                    if ctx_user:
+                                        event_data["user_id"] = ctx_user
+                                logger.info("Received HA Assist sorted_capture event.")
+                                try:
+                                    await self.handle_assist_capture(
+                                        event_data,
+                                        db,
+                                        now_local=now_val,
+                                    )
+                                except Exception as exc:
+                                    logger.warning("Could not handle sorted_capture event: %s", exc)
+                                continue
+
                             action_str = str(event_data.get("action") or "")
                             reply_text = str(event_data.get("reply_text") or "")
                             if action_str.startswith("SORTED_"):
@@ -513,6 +622,7 @@ class HAClient:
                                         action_str,
                                         db,
                                         reply_text=reply_text,
+                                        now_local=now_val,
                                     )
                                 except ValueError as exc:
                                     logger.warning("Could not handle action %s: %s", action_str, exc)

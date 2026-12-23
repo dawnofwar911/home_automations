@@ -742,6 +742,34 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await client.close()
 
+    async def test_ha_assist_capture_event_creates_and_hands_off_task(self) -> None:
+        tz = ZoneInfo("Europe/London")
+        db = Database(self.db_path)
+        try:
+            alex = db.create_member("Alex", ha_user_name="alex")
+            sam = db.create_member("Sam", ha_user_name="sam")
+            ha = HAClient(self.config)
+            task = await ha.handle_assist_capture(
+                {"text": "Book dentist tomorrow at 2pm for Sam", "created_by": "alex"},
+                db,
+                now_local=datetime(2026, 12, 23, 12, 0, tzinfo=tz),
+            )
+            self.assertIsNotNone(task)
+            assert task is not None
+            self.assertEqual(task["created_by"], alex["id"])
+            self.assertEqual(task["assigned_to"], sam["id"])
+            self.assertEqual(task["due_at"], "2026-12-24T14:00")
+            self.assertEqual(task["status"], "pending")
+
+            notifs = db.list_notifications()
+            handoff = next(n for n in notifs if n["kind"] == "handoff")
+            self.assertEqual(handoff["member_id"], sam["id"])
+            confirm = next(n for n in notifs if n["title"] == "Sorted via Assist")
+            self.assertEqual(confirm["member_id"], alex["id"])
+            self.assertIn("Sam", confirm["message"])
+        finally:
+            db.close()
+
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")

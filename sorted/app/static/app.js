@@ -383,6 +383,57 @@ async function handleParseText() {
   }
 }
 
+function inferAudioMime(file) {
+  const rawType = (file && file.type ? file.type : "").split(";", 1)[0].trim();
+  if (rawType && rawType !== "application/octet-stream") {
+    return rawType;
+  }
+  const name = (file && file.name ? file.name : "").toLowerCase();
+  if (name.endsWith(".m4a") || name.endsWith(".mp4")) return "audio/mp4";
+  if (name.endsWith(".webm")) return "audio/webm";
+  if (name.endsWith(".ogg") || name.endsWith(".oga")) return "audio/ogg";
+  if (name.endsWith(".wav")) return "audio/wav";
+  if (name.endsWith(".mp3")) return "audio/mp3";
+  if (name.endsWith(".aac")) return "audio/aac";
+  if (name.endsWith(".amr")) return "audio/amr";
+  if (name.endsWith(".3gp")) return "audio/3gpp";
+  return "audio/mp4";
+}
+
+async function uploadAudioForParse(blob, mimeType) {
+  const hint = el("captureHint");
+  hint.textContent = "Transcribing & sorting voice note…";
+  try {
+    const base64 = await new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const result = String(reader.result || "");
+        resolve(result.includes(",") ? result.split(",", 2)[1] : result);
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
+
+    const parsed = await api("api/parse", {
+      method: "POST",
+      body: JSON.stringify({
+        audio_base64: base64,
+        audio_mime: mimeType || "audio/webm",
+      }),
+    });
+    el("captureInput").value = parsed.transcript || "";
+    const label =
+      parsed.parsed_by === "gemini"
+        ? "Heard & sorted by Gemini — tap to confirm"
+        : "Heard & sorted — tap to confirm";
+    openConfirmCard(parsed, label);
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    hint.textContent = "Say it, it’s sorted — preview before handing off.";
+  }
+}
+
 async function toggleRecording() {
   const micBtn = el("micBtn");
   const hint = el("captureHint");
@@ -392,9 +443,9 @@ async function toggleRecording() {
     return;
   }
 
+  // Fallback to native mobile audio recorder over local HTTP or restricted iframes
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    el("captureInput").focus();
-    showToast("In-app mic needs HTTPS (Nabu Casa) — tap your keyboard mic to dictate!");
+    el("audioFileInput").click();
     return;
   }
 
@@ -415,42 +466,18 @@ async function toggleRecording() {
     recorder.onstop = async () => {
       state.isRecording = false;
       micBtn.classList.remove("is-recording");
-      hint.textContent = "Transcribing & sorting voice note…";
       stream.getTracks().forEach((t) => t.stop());
 
       const blob = new Blob(state.audioChunks, { type: recorder.mimeType || "audio/webm" });
-      const base64 = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const result = String(reader.result || "");
-          resolve(result.includes(",") ? result.split(",", 2)[1] : result);
-        };
-        reader.onerror = reject;
-        reader.readAsDataURL(blob);
-      });
-
-      try {
-        const parsed = await api("api/parse", {
-          method: "POST",
-          body: JSON.stringify({
-            audio_base64: base64,
-            audio_mime: blob.type || "audio/webm",
-          }),
-        });
-        el("captureInput").value = parsed.transcript || "";
-        openConfirmCard(parsed, "Heard & sorted — tap to confirm");
-      } catch (err) {
-        showToast(err.message);
-      } finally {
-        hint.textContent = "Say it, it’s sorted — preview before handing off.";
-      }
+      await uploadAudioForParse(blob, blob.type || "audio/webm");
     };
 
     recorder.start();
   } catch (err) {
-    showToast("Could not access microphone.");
     state.isRecording = false;
     micBtn.classList.remove("is-recording");
+    // HA Ingress iframes or WebView policies may block getUserMedia; use native recorder
+    el("audioFileInput").click();
   }
 }
 
@@ -1238,6 +1265,12 @@ function initEvents() {
     if (e.key === "Enter") handleParseText();
   });
   el("micBtn").addEventListener("click", toggleRecording);
+  el("audioFileInput").addEventListener("change", async (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = "";
+    if (!file) return;
+    await uploadAudioForParse(file, inferAudioMime(file));
+  });
   el("manualOpenBtn").addEventListener("click", () => openConfirmCard({}, "New task"));
   el("confirmCancelBtn").addEventListener("click", closeConfirmCard);
   el("confirmEditResetBtn").addEventListener("click", () => openConfirmCard({}, "New task"));

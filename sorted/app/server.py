@@ -562,7 +562,15 @@ async def _on_startup(app: web.Application) -> None:
     bg_tasks: list[asyncio.Task[Any]] = []
 
     if config.is_ha_mode:
-        bg_tasks.append(asyncio.create_task(ha.run_websocket_listener(db, stop_event)))
+        bg_tasks.append(
+            asyncio.create_task(
+                ha.run_websocket_listener(
+                    db,
+                    stop_event,
+                    get_now_local=lambda: _get_now_local(app),
+                )
+            )
+        )
     bg_tasks.append(
         asyncio.create_task(
             run_reminder_loop(db, ha, lambda: _get_now_local(app), stop_event)

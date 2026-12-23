@@ -40,6 +40,31 @@ Sorted works offline with a built-in quick parser, or you can connect a free **G
 | `notify_on_status_change` | `true` | Send a quiet update to the task creator when the assignee accepts, declines, or completes it. |
 | `log_level` | `info` | Logging verbosity (`debug`, `info`, `warning`, `error`). |
 
+## Voice Capture via Home Assistant Assist (Works on Local HTTP & Home Screen)
+
+Instead of opening the browser mic inside an Ingress iframe, you can capture tasks directly with Home Assistant's built-in **Assist** microphone (Android/iOS Companion App, Assist home-screen widget, or a Voice PE speaker).
+
+Go to **Settings → Automations & scenes → Create automation → ⋮ → Edit in YAML** and paste:
+
+```yaml
+alias: "Sorted: Assist Voice Capture"
+triggers:
+  - trigger: conversation
+    command:
+      - "sort {text}"
+      - "sorted {text}"
+      - "hand off {text}"
+actions:
+  - event: sorted_capture
+    event_data:
+      text: "{{ trigger.slots.text }}"
+      user_id: "{{ trigger.context.user_id | default('') }}"
+  - set_conversation_response: "Sent to Sorted!"
+mode: queued
+```
+
+Now say or type something like *"Sort ask Emma to pick up milk tomorrow at 5"* in HA Assist — Sorted parses it (using Gemini if configured), creates/hands off the task, and sends you a confirmation notification.
+
 ## Data & Backups
 
 All tasks, profiles, and notification logs live in a single SQLite file at `/data/sorted.db`, which is automatically included in your Home Assistant backups (including Nabu Casa cloud backups).
