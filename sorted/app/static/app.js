@@ -22,6 +22,8 @@ const STATUS_LABELS = {
 const state = {
   appMode: "dev",
   currentMember: null,
+  ingressUser: "",
+  ingressMatched: false,
   members: [],
   tasks: [],
   notifications: [],
@@ -51,9 +53,11 @@ function escapeHtml(value) {
 
 function getHeaders() {
   const headers = { "Content-Type": "application/json" };
-  const savedMember = sessionStorage.getItem("sorted_member_id");
-  if (savedMember) {
-    headers["X-Sorted-Member-Id"] = savedMember;
+  if (state.appMode === "dev") {
+    const savedMember = sessionStorage.getItem("sorted_member_id");
+    if (savedMember) {
+      headers["X-Sorted-Member-Id"] = savedMember;
+    }
   }
   return headers;
 }
@@ -175,6 +179,11 @@ async function loadBootstrap() {
   try {
     const data = await api("api/bootstrap");
     state.appMode = data.app_mode;
+    state.ingressUser = data.ingress_user || "";
+    state.ingressMatched = Boolean(data.ingress_matched);
+    if (state.appMode === "ha") {
+      sessionStorage.removeItem("sorted_member_id");
+    }
     state.members = data.members || [];
     state.currentMember = data.current_member;
     state.tasks = data.tasks || [];
@@ -241,19 +250,32 @@ function renderHeader() {
     notifBadge.hidden = true;
   }
 
+  const isHa = state.appMode === "ha";
+  const switcherBtn = el("memberSwitcherBtn");
+  const chevron = el("memberChevron");
+  switcherBtn.disabled = isHa;
+  switcherBtn.title = isHa ? "Signed in via Home Assistant" : "Switch parent (dev mode)";
+  chevron.hidden = isHa;
+  if (isHa) {
+    el("memberPopover").hidden = true;
+  }
+
   const popover = el("memberPopover");
-  popover.innerHTML = state.members
-    .map(
-      (m) => `
+  popover.innerHTML = isHa
+    ? ""
+    : state.members
+        .map(
+          (m) => `
       <button type="button" class="popover-item ${state.currentMember && m.id === state.currentMember.id ? "is-active" : ""}" data-switch-member="${m.id}">
         <span class="dot" style="background:${escapeHtml(m.color)}"></span>
         <span>${escapeHtml(m.name)}</span>
       </button>`
-    )
-    .join("");
+        )
+        .join("");
 }
 
 function toggleMemberPopover() {
+  if (state.appMode === "ha") return;
   const pop = el("memberPopover");
   pop.hidden = !pop.hidden;
 }
@@ -816,11 +838,13 @@ function renderNotifications() {
 // ------------------------------------------------------------------
 function renderGeminiSettings() {
   const banner = el("geminiStatusBanner");
-  if (state.geminiConfigured) {
-    banner.innerHTML = `<strong>Gemini voice &amp; text parsing active</strong> (${escapeHtml(state.geminiModel)}).`;
-  } else {
-    banner.innerHTML = `<strong>Gemini API key not set</strong> — using the built-in quick text parser. Add a free Google AI Studio key ${state.appMode === "dev" ? "below" : "in the Sorted add-on configuration"} to enable smarter parsing &amp; voice notes.`;
+  let html = state.geminiConfigured
+    ? `<strong>Gemini voice &amp; text parsing active</strong> (${escapeHtml(state.geminiModel)}).`
+    : `<strong>Gemini API key not set</strong> — using the built-in quick text parser. Add a free Google AI Studio key ${state.appMode === "dev" ? "below" : "in the Sorted add-on configuration"} to enable smarter parsing &amp; voice notes.`;
+  if (state.appMode === "ha" && state.ingressUser && !state.ingressMatched) {
+    html += `<div style="margin-top:8px;"><strong>Link your account:</strong> Signed in as <code>${escapeHtml(state.ingressUser)}</code> — enter this in your <em>HA Username</em> field below so Sorted detects you automatically.</div>`;
   }
+  banner.innerHTML = html;
   const form = el("geminiSettingsForm");
   form.hidden = state.appMode === "ha";
   if (state.appMode !== "ha") {

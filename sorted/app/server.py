@@ -42,19 +42,25 @@ def _resolve_current_member(
     request: web.Request,
     db: Database,
     members: list[dict[str, Any]],
+    *,
+    allow_override: bool | None = None,
 ) -> dict[str, Any] | None:
     if not members:
         return None
 
-    # Explicit switcher header (dev mode or unmapped Ingress user)
-    override_id = request.headers.get("X-Sorted-Member-Id") or request.query.get("member_id")
-    if override_id:
-        try:
-            found = db.get_member(int(override_id))
-            if found:
-                return found
-        except ValueError:
-            pass
+    if allow_override is None:
+        allow_override = not request.app[CONFIG_KEY].is_ha_mode
+
+    # Explicit switcher header only in local dev mode (never in HA Ingress mode)
+    if allow_override:
+        override_id = request.headers.get("X-Sorted-Member-Id") or request.query.get("member_id")
+        if override_id:
+            try:
+                found = db.get_member(int(override_id))
+                if found:
+                    return found
+            except ValueError:
+                pass
 
     # Home Assistant Ingress identity headers
     ha_user = request.headers.get("X-Remote-User-Name")
@@ -95,13 +101,16 @@ async def handle_bootstrap(request: web.Request) -> web.Response:
     current = _resolve_current_member(request, db, members)
     tasks = db.list_tasks()
     notifications = db.list_notifications(limit=30)
+    ha_user = request.headers.get("X-Remote-User-Name")
+    ha_display = request.headers.get("X-Remote-User-Display-Name")
+    ha_id = request.headers.get("X-Remote-User-Id")
+    ingress_matched = bool(db.find_member_by_ha_identity(ha_user, ha_display, ha_id))
     return web.json_response(
         {
             "app_mode": "ha" if config.is_ha_mode else "dev",
             "current_member": current,
-            "ingress_user": request.headers.get("X-Remote-User-Display-Name")
-            or request.headers.get("X-Remote-User-Name")
-            or "",
+            "ingress_user": ha_user or ha_display or "",
+            "ingress_matched": ingress_matched,
             "members": members,
             "tasks": tasks,
             "notifications": notifications,

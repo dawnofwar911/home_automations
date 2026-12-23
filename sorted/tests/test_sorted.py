@@ -708,6 +708,40 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task["proposed_due_at"], "2026-12-26T11:00")
         self.assertEqual(task["status_note"], "After school run")
 
+    async def test_ha_mode_ignores_member_override_header(self) -> None:
+        ha_cfg = AppConfig(
+            supervisor_token="fake-supervisor-token",
+            timezone="Europe/London",
+            data_dir=Path(self._tmpdir.name),
+        )
+        ha_db_path = Path(self._tmpdir.name) / "ha_sorted.db"
+        ha_app = create_app(ha_cfg, db_path=ha_db_path, start_background_tasks=False)
+        db = Database(ha_db_path)
+        try:
+            db.create_member("Alex", ha_user_name="alex")
+            sam = db.create_member("Sam", ha_user_name="sam")
+        finally:
+            db.close()
+
+        client = TestClient(TestServer(ha_app))
+        await client.start_server()
+        try:
+            resp = await client.get(
+                "/api/bootstrap",
+                headers={
+                    "X-Remote-User-Name": "alex",
+                    "X-Sorted-Member-Id": str(sam["id"]),
+                },
+            )
+            self.assertEqual(resp.status, 200)
+            data = await resp.json()
+            self.assertEqual(data["app_mode"], "ha")
+            self.assertEqual(data["current_member"]["name"], "Alex")
+            self.assertTrue(data["ingress_matched"])
+            self.assertEqual(data["ingress_user"], "alex")
+        finally:
+            await client.close()
+
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")

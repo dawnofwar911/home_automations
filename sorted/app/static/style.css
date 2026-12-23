@@ -141,6 +141,15 @@ body {
   border-color: var(--accent);
 }
 
+.member-pill:disabled {
+  cursor: default;
+  opacity: 1;
+}
+
+.member-pill:disabled:hover {
+  border-color: var(--border);
+}
+
 .dot {
   width: 10px;
   height: 10px;
