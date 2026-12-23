@@ -754,8 +754,8 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
             re.search(r'\bapi\(\s*["\']/', app_js),
             "app.js API calls must be relative (no leading '/') for HA Ingress.",
         )
-        self.assertIn('href="static/style.css"', index_html)
-        self.assertIn('src="static/app.js"', index_html)
+        self.assertIn('href="static/style.css', index_html)
+        self.assertIn('src="static/app.js', index_html)
 
 
 if __name__ == "__main__":

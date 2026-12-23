@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#4F46E5">
   <title>Sorted — Family Handoff</title>
-  <link rel="stylesheet" href="static/style.css">
+  <link rel="stylesheet" href="static/style.css?v=0.1.2">
 </head>
 <body>
   <div class="app-shell">
@@ -27,7 +27,7 @@
         <button class="member-pill" id="memberSwitcherBtn" type="button" title="Current parent">
           <span class="dot" id="currentMemberDot"></span>
           <span id="currentMemberName">Loading…</span>
-          <svg class="chevron" id="memberChevron" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+          <svg class="chevron" id="memberChevron" style="display:none" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
             <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/>
           </svg>
         </button>
@@ -214,6 +214,6 @@
   <!-- Toast -->
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="static/app.js"></script>
+  <script src="static/app.js?v=0.1.2"></script>
 </body>
 </html>

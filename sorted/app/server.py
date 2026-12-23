@@ -87,7 +87,10 @@ async def _json_body(request: web.Request) -> dict[str, Any]:
 # Static Routes
 # ------------------------------------------------------------------
 async def handle_index(_request: web.Request) -> web.FileResponse:
-    return web.FileResponse(STATIC_DIR / "index.html")
+    return web.FileResponse(
+        STATIC_DIR / "index.html",
+        headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+    )
 
 
 # ------------------------------------------------------------------

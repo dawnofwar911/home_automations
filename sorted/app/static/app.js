@@ -30,6 +30,7 @@ const state = {
   discovery: { persons: [], notify_services: [] },
   geminiConfigured: false,
   geminiModel: "",
+  timezone: "",
   activeTab: "for_me",
   selectedAssigneeId: null,
   openInlinePanel: null, // { taskId, type: 'reschedule' | 'decline' | 'edit' }
@@ -190,6 +191,7 @@ async function loadBootstrap() {
     state.notifications = data.notifications || [];
     state.geminiConfigured = Boolean(data.gemini_configured);
     state.geminiModel = data.gemini_model || "";
+    state.timezone = data.timezone || "";
 
     if (state.currentMember && !state.selectedAssigneeId) {
       const other = state.members.find((m) => m.id !== state.currentMember.id);
@@ -255,7 +257,7 @@ function renderHeader() {
   const chevron = el("memberChevron");
   switcherBtn.disabled = isHa;
   switcherBtn.title = isHa ? "Signed in via Home Assistant" : "Switch parent (dev mode)";
-  chevron.hidden = isHa;
+  chevron.style.display = isHa ? "none" : "";
   if (isHa) {
     el("memberPopover").hidden = true;
   }
@@ -391,7 +393,8 @@ async function toggleRecording() {
   }
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    showToast("Microphone recording requires HTTPS or localhost.");
+    el("captureInput").focus();
+    showToast("In-app mic needs HTTPS (Nabu Casa) — tap your keyboard mic to dictate!");
     return;
   }
 
@@ -841,6 +844,8 @@ function renderGeminiSettings() {
   let html = state.geminiConfigured
     ? `<strong>Gemini voice &amp; text parsing active</strong> (${escapeHtml(state.geminiModel)}).`
     : `<strong>Gemini API key not set</strong> — using the built-in quick text parser. Add a free Google AI Studio key ${state.appMode === "dev" ? "below" : "in the Sorted add-on configuration"} to enable smarter parsing &amp; voice notes.`;
+  const tzLabel = state.timezone || "Auto (Home Assistant)";
+  html += `<div style="margin-top:6px;font-size:0.8rem;opacity:0.85;">Timezone: <strong>${escapeHtml(tzLabel)}</strong></div>`;
   if (state.appMode === "ha" && state.ingressUser && !state.ingressMatched) {
     html += `<div style="margin-top:8px;"><strong>Link your account:</strong> Signed in as <code>${escapeHtml(state.ingressUser)}</code> — enter this in your <em>HA Username</em> field below so Sorted detects you automatically.</div>`;
   }
