@@ -1,0 +1,404 @@
+"""Free Google Gemini API voice/text parser with graceful local fallback."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from datetime import datetime, timedelta
+from typing import Any
+
+import aiohttp
+
+from .config import AppConfig
+
+logger = logging.getLogger("sorted.llm")
+
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+FALLBACK_GEMINI_MODELS = (
+    "gemini-flash-lite-latest",
+    "gemini-2.5-flash-lite",
+    "gemini-flash-latest",
+    "gemini-3.5-flash-lite",
+)
+
+WEEKDAY_MAP = {
+    "monday": 0,
+    "mon": 0,
+    "tuesday": 1,
+    "tue": 1,
+    "tues": 1,
+    "wednesday": 2,
+    "wed": 2,
+    "thursday": 3,
+    "thu": 3,
+    "thurs": 3,
+    "friday": 4,
+    "fri": 4,
+    "saturday": 5,
+    "sat": 5,
+    "sunday": 6,
+    "sun": 6,
+}
+
+TIME_RE = re.compile(
+    r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b",
+    re.IGNORECASE,
+)
+
+RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "transcript": {"type": "STRING"},
+        "title": {"type": "STRING"},
+        "assigned_to_name": {"type": "STRING", "nullable": True},
+        "due_date": {"type": "STRING", "nullable": True},
+        "due_time": {"type": "STRING", "nullable": True},
+        "all_day": {"type": "BOOLEAN"},
+        "notes": {"type": "STRING"},
+        "location": {"type": "STRING"},
+    },
+    "required": ["transcript", "title", "all_day", "notes", "location"],
+}
+
+
+def _match_member(
+    name_candidate: str | None,
+    members: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    if not name_candidate:
+        return None
+    target = name_candidate.strip().lower()
+    if not target:
+        return None
+    for member in members:
+        if member["name"].strip().lower() == target:
+            return member
+    for member in members:
+        first = member["name"].strip().split()[0].lower()
+        if first == target or target in member["name"].strip().lower():
+            return member
+    return None
+
+
+def _combine_due(due_date: str | None, due_time: str | None, all_day: bool) -> tuple[str | None, bool]:
+    clean_date = (due_date or "").strip()
+    clean_time = (due_time or "").strip()
+    if not clean_date:
+        return None, all_day
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", clean_date):
+        return None, all_day
+    if all_day or not clean_time:
+        return clean_date, True
+    m = re.match(r"^(\d{1,2}):(\d{2})", clean_time)
+    if not m:
+        return clean_date, True
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return f"{clean_date}T{hh:02d}:{mm:02d}", False
+    return clean_date, True
+
+
+def _fallback_parse(
+    text: str,
+    members: list[dict[str, Any]],
+    now_local: datetime,
+    *,
+    current_member: dict[str, Any] | None = None,
+    warning: str = "",
+) -> dict[str, Any]:
+    raw = (text or "").strip()
+    working = raw
+    assigned_member: dict[str, Any] | None = None
+
+    # 1. Detect assignee ("for Sam", "Sam:", "ask Sam to ...")
+    for member in members:
+        name = re.escape(member["name"].split()[0])
+        patterns = [
+            rf"\b(?:for|to|assign(?:ed)?\s+to)\s+{name}\b",
+            rf"^{name}\s*[:,\-]\s*",
+            rf"\bask\s+{name}\s+to\b",
+        ]
+        for pat in patterns:
+            if re.search(pat, working, re.IGNORECASE):
+                assigned_member = member
+                working = re.sub(pat, " ", working, count=1, flags=re.IGNORECASE)
+                break
+        if assigned_member:
+            break
+
+    # Detect self-assignment ("remind me to ...", "for me", "I need to ...")
+    if not assigned_member and current_member:
+        self_patterns = [
+            r"\bremind\s+me\s+(?:to\s+)?",
+            r"\bfor\s+me\b",
+            r"\b(?:i\s+need\s+to|i\s+should|i\s+must)\b",
+        ]
+        for pat in self_patterns:
+            if re.search(pat, working, re.IGNORECASE):
+                assigned_member = current_member
+                working = re.sub(pat, " ", working, count=1, flags=re.IGNORECASE)
+                break
+
+    # 2. Detect relative duration ("in 30 mins", "in 2 hours") or relative date
+    due_date: str | None = None
+    due_time: str | None = None
+    today = now_local.date()
+
+    rel_match = re.search(
+        r"\bin\s+(\d+)\s*(min(?:ute)?s?|hr?s?|hours?)\b",
+        working,
+        re.IGNORECASE,
+    )
+    if rel_match:
+        amount = int(rel_match.group(1))
+        unit = rel_match.group(2).lower()
+        target_dt = now_local + (
+            timedelta(minutes=amount) if unit.startswith("min") else timedelta(hours=amount)
+        )
+        due_date = target_dt.date().isoformat()
+        due_time = f"{target_dt.hour:02d}:{target_dt.minute:02d}"
+        working = working[: rel_match.start()] + " " + working[rel_match.end() :]
+    elif re.search(r"\btomorrow\b", working, re.IGNORECASE):
+        due_date = (today + timedelta(days=1)).isoformat()
+        working = re.sub(r"\btomorrow\b", " ", working, flags=re.IGNORECASE)
+    elif re.search(r"\btoday\b|\btonight\b", working, re.IGNORECASE):
+        due_date = today.isoformat()
+        working = re.sub(r"\b(?:today|tonight)\b", " ", working, flags=re.IGNORECASE)
+    else:
+        iso_match = re.search(r"\b(\d{4}-\d{2}-\d{2})\b", working)
+        if iso_match:
+            due_date = iso_match.group(1)
+            working = working.replace(due_date, " ", 1)
+        else:
+            for word, target_wd in WEEKDAY_MAP.items():
+                pat = rf"\b(?:on\s+|this\s+|next\s+)?{word}\b"
+                if re.search(pat, working, re.IGNORECASE):
+                    delta = (target_wd - today.weekday()) % 7
+                    if delta == 0:
+                        delta = 7
+                    due_date = (today + timedelta(days=delta)).isoformat()
+                    working = re.sub(pat, " ", working, count=1, flags=re.IGNORECASE)
+                    break
+
+    # 3. Detect time (require ":" or "am/pm" or explicit "at <hour>")
+    if due_time is None:
+        for match in TIME_RE.finditer(working):
+            full = match.group(0)
+            hour_s, min_s, ampm = match.groups()
+            has_colon = min_s is not None
+            has_ampm = ampm is not None
+            has_at = full.lower().strip().startswith("at ")
+            if not (has_colon or has_ampm or has_at):
+                continue
+            hour = int(hour_s)
+            minute = int(min_s or 0)
+            if ampm:
+                ap = ampm.lower()
+                if ap == "pm" and hour < 12:
+                    hour += 12
+                elif ap == "am" and hour == 12:
+                    hour = 0
+            if 0 <= hour <= 23 and 0 <= minute <= 59:
+                due_time = f"{hour:02d}:{minute:02d}"
+                working = working[: match.start()] + " " + working[match.end() :]
+                break
+
+    # 4. Clean up leftover punctuation and whitespace for title
+    title = re.sub(r"\s+", " ", working).strip(" ,.-:;")
+    if title:
+        title = title[0].upper() + title[1:]
+    elif raw:
+        title = raw[0].upper() + raw[1:]
+
+    due_at, all_day = _combine_due(due_date, due_time, all_day=(due_time is None))
+    result: dict[str, Any] = {
+        "transcript": raw,
+        "title": title,
+        "assigned_to_id": assigned_member["id"] if assigned_member else None,
+        "assigned_to_name": assigned_member["name"] if assigned_member else None,
+        "due_at": due_at,
+        "all_day": all_day,
+        "notes": "",
+        "location": "",
+        "parsed_by": "fallback",
+    }
+    if warning:
+        result["warning"] = warning
+    return result
+
+
+async def parse_capture(
+    *,
+    text: str | None,
+    audio_base64: str | None,
+    audio_mime: str | None,
+    members: list[dict[str, Any]],
+    now_local: datetime,
+    config: AppConfig,
+    session: aiohttp.ClientSession,
+    current_member_name: str | None = None,
+) -> dict[str, Any]:
+    """Parse a natural-language text or voice clip into a structured task card."""
+    clean_text = (text or "").strip()
+    clean_audio = (audio_base64 or "").strip()
+    if not clean_text and not clean_audio:
+        raise ValueError("Provide text or an audio recording to parse.")
+
+    current_member = _match_member(current_member_name, members)
+
+    if not config.gemini_api_key:
+        if clean_audio and not clean_text:
+            raise ValueError(
+                "Voice recording needs a free Gemini API key. Add gemini_api_key in the add-on config (or type your task instead)."
+            )
+        return _fallback_parse(
+            clean_text,
+            members,
+            now_local,
+            current_member=current_member,
+            warning="No Gemini API key configured — used quick local parser.",
+        )
+
+    member_names = [m["name"] for m in members]
+    speaker_hint = f"The person speaking/typing is {current_member_name}. " if current_member_name else ""
+    self_rule = (
+        f"- If the speaker says 'for me', 'remind me', or 'I need to', set assigned_to_name to '{current_member_name}'.\n"
+        if current_member_name
+        else ""
+    )
+    prompt = (
+        "You extract a single household task from a parent's voice note or text message.\n"
+        f"Current local date/time: {now_local.strftime('%A, %Y-%m-%d %H:%M')}.\n"
+        f"Household members: {', '.join(member_names) if member_names else 'none'}.\n"
+        f"{speaker_hint}"
+        "Rules:\n"
+        "- transcript: verbatim text of what was said/typed.\n"
+        "- title: short, clear action title (no assignee name or date fluff unless part of the task).\n"
+        "- assigned_to_name: exact name from Household members if mentioned (e.g. 'for Sam', 'it's for Alex'), else null.\n"
+        f"{self_rule}"
+        "- due_date: YYYY-MM-DD resolved relative to Current local date/time, or null if no date.\n"
+        "- due_time: 24-hour HH:MM if a specific time is given, else null.\n"
+        "- all_day: true if no specific time was given.\n"
+        "- notes: any extra context (keep concise, empty string if none).\n"
+        "- location: place/clinic/shop if mentioned, else empty string.\n"
+    )
+    if clean_text:
+        prompt += f"\nMessage: {clean_text}"
+
+    parts: list[dict[str, Any]] = []
+    if clean_audio:
+        mime = (audio_mime or "audio/webm").split(";", 1)[0].strip()
+        parts.append({"inline_data": {"mime_type": mime, "data": clean_audio}})
+    parts.append({"text": prompt})
+
+    payload = {
+        "contents": [{"parts": parts}],
+        "generationConfig": {
+            "responseMimeType": "application/json",
+            "responseSchema": RESPONSE_SCHEMA,
+            "temperature": 0.1,
+        },
+    }
+
+    candidates = [config.gemini_model] + [
+        m for m in FALLBACK_GEMINI_MODELS if m != config.gemini_model
+    ]
+
+    data: dict[str, Any] | None = None
+    model_used = config.gemini_model
+    last_status: int | None = None
+    last_error_reason = ""
+
+    for model in candidates:
+        url = f"{GEMINI_API_BASE}/{model}:generateContent"
+        try:
+            async with session.post(
+                url,
+                headers={
+                    "x-goog-api-key": config.gemini_api_key,
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    model_used = model
+                    break
+
+                body = await resp.text()
+                last_status = resp.status
+                logger.warning("Gemini API (%s) HTTP %s: %s", model, resp.status, body[:300])
+
+                if resp.status in (503, 429, 404):
+                    if resp.status == 503:
+                        last_error_reason = "high demand (503)"
+                    elif resp.status == 429:
+                        last_error_reason = "rate limit (429)"
+                    else:
+                        last_error_reason = f"model unavailable ({resp.status})"
+                    continue
+
+                if resp.status in (400, 401, 403):
+                    last_error_reason = f"HTTP {resp.status} — check your API key"
+                    break
+
+                last_error_reason = f"HTTP {resp.status}"
+                break
+        except asyncio.TimeoutError:
+            last_error_reason = "timeout"
+            logger.warning("Gemini API (%s) timed out.", model)
+            continue
+        except aiohttp.ClientError as exc:
+            last_error_reason = "network error"
+            logger.warning("Gemini API (%s) request failed: %s", model, exc)
+            break
+
+    if data is None:
+        detail = last_error_reason or (f"HTTP {last_status}" if last_status else "unavailable")
+        if clean_text:
+            return _fallback_parse(
+                clean_text,
+                members,
+                now_local,
+                current_member=current_member,
+                warning=f"Gemini unavailable ({detail}) — used quick local parser.",
+            )
+        raise RuntimeError(f"Gemini unavailable ({detail}).")
+
+    try:
+        text_out = data["candidates"][0]["content"]["parts"][0]["text"]
+        parsed = json.loads(text_out)
+    except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+        logger.warning("Unexpected Gemini payload: %s", exc)
+        if clean_text:
+            return _fallback_parse(
+                clean_text,
+                members,
+                now_local,
+                current_member=current_member,
+                warning="Could not read Gemini response — used quick local parser.",
+            )
+        raise RuntimeError("Could not parse Gemini response.")
+
+    matched = _match_member(parsed.get("assigned_to_name"), members)
+    due_at, all_day = _combine_due(
+        parsed.get("due_date"),
+        parsed.get("due_time"),
+        bool(parsed.get("all_day", False)),
+    )
+    title = str(parsed.get("title") or clean_text or "New task").strip()
+    return {
+        "transcript": str(parsed.get("transcript") or clean_text).strip(),
+        "title": title,
+        "assigned_to_id": matched["id"] if matched else None,
+        "assigned_to_name": matched["name"] if matched else None,
+        "due_at": due_at,
+        "all_day": all_day,
+        "notes": str(parsed.get("notes") or "").strip(),
+        "location": str(parsed.get("location") or "").strip(),
+        "parsed_by": "gemini",
+        "model_used": model_used,
+    }

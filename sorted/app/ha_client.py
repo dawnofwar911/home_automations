@@ -1,0 +1,528 @@
+"""Home Assistant Supervisor API client & actionable notification listener."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from datetime import datetime
+from typing import Any
+
+import aiohttp
+
+from .config import AppConfig
+from .db import Database
+from .llm import parse_capture
+
+logger = logging.getLogger("sorted.ha")
+
+SUPERVISOR_API_BASE = "http://supervisor/core/api"
+SUPERVISOR_WS_URL = "ws://supervisor/core/websocket"
+ACTION_RE = re.compile(r"^SORTED_(ACCEPT|DONE|DECLINE|RESCHEDULE)_(\d+)$")
+
+
+def _format_due_brief(due_at: str | None, all_day: bool) -> str:
+    if not due_at:
+        return ""
+    if all_day or len(due_at) == 10:
+        return f"Due {due_at[:10]}"
+    if "T" in due_at:
+        date_part, time_part = due_at.split("T", 1)
+        return f"Due {date_part} at {time_part[:5]}"
+    return f"Due {due_at}"
+
+
+class HAClient:
+    """Talks to Home Assistant Core via Supervisor proxy (or simulates in dev mode)."""
+
+    def __init__(self, config: AppConfig, session: aiohttp.ClientSession | None = None) -> None:
+        self.config = config
+        self._session = session
+
+    def set_session(self, session: aiohttp.ClientSession) -> None:
+        self._session = session
+
+    @property
+    def is_ha_mode(self) -> bool:
+        return self.config.is_ha_mode
+
+    def _headers(self) -> dict[str, str]:
+        return {
+            "Authorization": f"Bearer {self.config.supervisor_token}",
+            "Content-Type": "application/json",
+        }
+
+    async def get_ha_timezone(self) -> str | None:
+        if not self.is_ha_mode or not self._session:
+            return None
+        try:
+            async with self._session.get(
+                f"{SUPERVISOR_API_BASE}/config",
+                headers=self._headers(),
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    tz = str(data.get("time_zone") or "").strip()
+                    return tz or None
+                logger.warning("Failed to fetch HA config: HTTP %s", resp.status)
+        except Exception as exc:
+            logger.warning("Could not fetch HA timezone: %s", exc)
+        return None
+
+    async def discover_entities(self) -> dict[str, Any]:
+        """Discover person.* entities and notify.mobile_app_* services from HA."""
+        if not self.is_ha_mode or not self._session:
+            return {
+                "persons": [
+                    {"entity_id": "person.alex", "name": "Alex", "user_id": ""},
+                    {"entity_id": "person.sam", "name": "Sam", "user_id": ""},
+                ],
+                "notify_services": [
+                    "mobile_app_alex_phone",
+                    "mobile_app_sam_phone",
+                ],
+            }
+
+        persons: list[dict[str, str]] = []
+        notify_services: list[str] = []
+
+        try:
+            async with self._session.get(
+                f"{SUPERVISOR_API_BASE}/states",
+                headers=self._headers(),
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    states = await resp.json()
+                    for state in states:
+                        entity_id = str(state.get("entity_id") or "")
+                        if entity_id.startswith("person."):
+                            attrs = state.get("attributes") or {}
+                            persons.append(
+                                {
+                                    "entity_id": entity_id,
+                                    "name": str(attrs.get("friendly_name") or entity_id.split(".", 1)[1]),
+                                    "user_id": str(attrs.get("user_id") or ""),
+                                }
+                            )
+        except Exception as exc:
+            logger.warning("Failed to discover HA person entities: %s", exc)
+
+        try:
+            async with self._session.get(
+                f"{SUPERVISOR_API_BASE}/services",
+                headers=self._headers(),
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    domains = await resp.json()
+                    for item in domains:
+                        if item.get("domain") == "notify":
+                            services = item.get("services") or {}
+                            for service_name in sorted(services.keys()):
+                                if service_name.startswith("mobile_app_"):
+                                    notify_services.append(service_name)
+        except Exception as exc:
+            logger.warning("Failed to discover HA notify services: %s", exc)
+
+        return {"persons": persons, "notify_services": notify_services}
+
+    async def auto_sync_members_if_empty(self, db: Database) -> int:
+        """Seed members from HA person.* entities on first startup in HA mode."""
+        if not self.is_ha_mode or db.list_members():
+            return 0
+        discovered = await self.discover_entities()
+        persons = discovered.get("persons") or []
+        notify_services = discovered.get("notify_services") or []
+        created = 0
+        for person in persons:
+            name = str(person.get("name") or "").strip()
+            if not name:
+                continue
+            first_token = name.split()[0].lower()
+            matched_service = next(
+                (svc for svc in notify_services if first_token in svc.lower()),
+                "",
+            )
+            db.create_member(
+                name=name,
+                ha_user_name=first_token,
+                notify_service=matched_service,
+            )
+            created += 1
+        if created:
+            logger.info("Auto-imported %s member(s) from Home Assistant.", created)
+        return created
+
+    def _build_task_actions(
+        self,
+        task_id: int,
+        *,
+        include_accept: bool = True,
+    ) -> list[dict[str, str]]:
+        reschedule_action = {
+            "action": f"SORTED_RESCHEDULE_{task_id}",
+            "title": "Reschedule",
+            "behavior": "textInput",
+            "textInputButtonTitle": "Suggest",
+            "textInputPlaceholder": "e.g. tomorrow 6pm or in 1 hour",
+        }
+        if include_accept:
+            return [
+                {"action": f"SORTED_ACCEPT_{task_id}", "title": "Accept"},
+                reschedule_action,
+                {"action": f"SORTED_DECLINE_{task_id}", "title": "Can't do it"},
+            ]
+        return [
+            {"action": f"SORTED_DONE_{task_id}", "title": "Done"},
+            reschedule_action,
+            {"action": f"SORTED_DECLINE_{task_id}", "title": "Can't do it"},
+        ]
+
+    async def _send_raw_notification(
+        self,
+        *,
+        db: Database,
+        member: dict[str, Any],
+        kind: str,
+        title: str,
+        message: str,
+        actions: list[dict[str, str]] | None = None,
+        tag: str | None = None,
+        task_id: int | None = None,
+    ) -> dict[str, Any]:
+        log_entry = db.log_notification(
+            member_id=member["id"],
+            task_id=task_id,
+            kind=kind,
+            title=title,
+            message=message,
+            actions=actions,
+        )
+
+        service_name = str(member.get("notify_service") or "").strip()
+        if service_name.startswith("notify."):
+            service_name = service_name.split(".", 1)[1]
+
+        if not self.is_ha_mode or not self._session or not service_name:
+            return log_entry
+
+        payload: dict[str, Any] = {
+            "title": title,
+            "message": message,
+        }
+        data_block: dict[str, Any] = {}
+        if actions:
+            data_block["actions"] = actions
+        if tag:
+            data_block["tag"] = tag
+        if data_block:
+            payload["data"] = data_block
+
+        url = f"{SUPERVISOR_API_BASE}/services/notify/{service_name}"
+        try:
+            async with self._session.post(
+                url,
+                headers=self._headers(),
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status not in (200, 201):
+                    body = await resp.text()
+                    logger.warning(
+                        "HA notify.%s returned HTTP %s: %s",
+                        service_name,
+                        resp.status,
+                        body[:200],
+                    )
+        except Exception as exc:
+            logger.warning("Failed sending HA notify.%s: %s", service_name, exc)
+
+        return log_entry
+
+    async def clear_task_notification(self, member: dict[str, Any] | None, task_id: int) -> None:
+        """Dismiss the active lock-screen notification for a task on HA mobile app."""
+        if not member or not self.is_ha_mode or not self._session:
+            return
+        service_name = str(member.get("notify_service") or "").strip()
+        if service_name.startswith("notify."):
+            service_name = service_name.split(".", 1)[1]
+        if not service_name:
+            return
+        payload = {
+            "message": "clear_notification",
+            "data": {"tag": f"sorted-task-{task_id}"},
+        }
+        try:
+            async with self._session.post(
+                f"{SUPERVISOR_API_BASE}/services/notify/{service_name}",
+                headers=self._headers(),
+                json=payload,
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status not in (200, 201):
+                    logger.warning("clear_notification failed on notify.%s: HTTP %s", service_name, resp.status)
+        except Exception as exc:
+            logger.warning("Failed clearing notification on notify.%s: %s", service_name, exc)
+
+    async def send_task_handoff(
+        self,
+        db: Database,
+        task: dict[str, Any],
+        assignee: dict[str, Any],
+        creator: dict[str, Any],
+    ) -> dict[str, Any]:
+        due_text = _format_due_brief(task.get("due_at"), bool(task.get("all_day")))
+        message = task["title"] if not due_text else f"{task['title']} — {due_text}"
+        return await self._send_raw_notification(
+            db=db,
+            member=assignee,
+            task_id=task["id"],
+            kind="handoff",
+            title=f"{creator['name']} handed off a task",
+            message=message,
+            actions=self._build_task_actions(task["id"]),
+            tag=f"sorted-task-{task['id']}",
+        )
+
+    async def send_task_updated(
+        self,
+        db: Database,
+        task: dict[str, Any],
+        recipient: dict[str, Any],
+        actor: dict[str, Any],
+        changed_fields: list[str],
+    ) -> dict[str, Any] | None:
+        if recipient["id"] == actor["id"] or not changed_fields:
+            return None
+        changes_text = ", ".join(changed_fields)
+        return await self._send_raw_notification(
+            db=db,
+            member=recipient,
+            task_id=task["id"],
+            kind="task_updated",
+            title="Task updated",
+            message=f"{actor['name']} updated '{task['title']}' ({changes_text})",
+            actions=[],
+            tag=f"sorted-task-{task['id']}-update",
+        )
+
+    async def send_status_update(
+        self,
+        db: Database,
+        task: dict[str, Any],
+        recipient: dict[str, Any],
+        actor: dict[str, Any],
+        verb: str,
+        note: str = "",
+    ) -> dict[str, Any] | None:
+        if not self.config.notify_on_status_change:
+            return None
+        if recipient["id"] == actor["id"]:
+            return None
+        msg = f"{actor['name']} {verb}: {task['title']}"
+        if note:
+            msg = f"{msg} ({note})"
+        return await self._send_raw_notification(
+            db=db,
+            member=recipient,
+            task_id=task["id"],
+            kind="status_update",
+            title="Sorted update",
+            message=msg,
+            actions=[],
+            tag=f"sorted-task-{task['id']}",
+        )
+
+    async def send_reminder(
+        self,
+        db: Database,
+        member: dict[str, Any],
+        title: str,
+        message: str,
+        *,
+        kind: str = "reminder",
+        task_id: int | None = None,
+        include_accept: bool = True,
+    ) -> dict[str, Any]:
+        actions = (
+            self._build_task_actions(task_id, include_accept=include_accept)
+            if task_id is not None
+            else []
+        )
+        tag = f"sorted-task-{task_id}" if task_id is not None else f"sorted-{kind}-{member['id']}"
+        return await self._send_raw_notification(
+            db=db,
+            member=member,
+            task_id=task_id,
+            kind=kind,
+            title=title,
+            message=message,
+            actions=actions,
+            tag=tag,
+        )
+
+    async def handle_notification_action(
+        self,
+        action_str: str,
+        db: Database,
+        *,
+        reply_text: str = "",
+        proposed_due_at: str = "",
+        note: str = "",
+        now_local: datetime | None = None,
+    ) -> dict[str, Any] | None:
+        """Handle SORTED_(ACCEPT|DONE|DECLINE|RESCHEDULE)_<task_id> from HA WS or dev UI."""
+        match = ACTION_RE.match((action_str or "").strip())
+        if not match:
+            return None
+
+        verb_key, task_id_str = match.groups()
+        task_id = int(task_id_str)
+        existing = db.get_task(task_id)
+        if not existing:
+            logger.warning("Notification action %s referenced missing task %s", action_str, task_id)
+            return None
+
+        clean_note = (note or "").strip()
+        if verb_key == "RESCHEDULE":
+            target_due = (proposed_due_at or "").strip()
+            clean_reply = (reply_text or "").strip()
+            if not target_due:
+                if not clean_reply:
+                    raise ValueError(
+                        "Enter a new date/time (e.g. 'tomorrow 6pm' or 'in 1 hour')."
+                    )
+                ref_now = now_local or datetime.now().astimezone()
+                if self._session is not None and self.config.gemini_api_key:
+                    parsed = await parse_capture(
+                        text=clean_reply,
+                        audio_base64=None,
+                        audio_mime=None,
+                        members=db.list_members(),
+                        now_local=ref_now,
+                        config=self.config,
+                        session=self._session,
+                        current_member_name=existing["assigned_to_name"],
+                    )
+                else:
+                    from .llm import _fallback_parse
+
+                    parsed = _fallback_parse(clean_reply, db.list_members(), ref_now)
+                target_due = str(parsed.get("due_at") or "").strip()
+                if not target_due:
+                    raise ValueError(
+                        "Could not understand the new date/time — try e.g. 'tomorrow 6pm' or 'in 1 hour'."
+                    )
+                if not clean_note:
+                    clean_note = clean_reply
+
+            updated = db.apply_task_action(
+                task_id,
+                "propose_reschedule",
+                proposed_due_at=target_due,
+                note=clean_note,
+                actor_id=existing["assigned_to"],
+            )
+            human_verb = "suggested a new time for"
+        else:
+            action_map = {
+                "ACCEPT": ("accept", "accepted"),
+                "DONE": ("done", "completed"),
+                "DECLINE": ("decline", "can't do"),
+            }
+            db_action, human_verb = action_map[verb_key]
+            updated = db.apply_task_action(
+                task_id,
+                db_action,
+                note=clean_note,
+                actor_id=existing["assigned_to"],
+            )
+
+        if not updated:
+            return None
+
+        db.mark_task_notifications_handled(task_id)
+        creator = db.get_member(updated["created_by"])
+        assignee = db.get_member(updated["assigned_to"])
+        if creator and assignee:
+            await self.send_status_update(
+                db,
+                updated,
+                creator,
+                assignee,
+                human_verb,
+                note=clean_note if verb_key == "RESCHEDULE" else "",
+            )
+        return updated
+
+    async def run_websocket_listener(self, db: Database, stop_event: asyncio.Event) -> None:
+        """Listen for mobile_app_notification_action events over Supervisor WS."""
+        if not self.is_ha_mode or not self._session:
+            return
+
+        backoff = 2
+        headers = {"Authorization": f"Bearer {self.config.supervisor_token}"}
+
+        while not stop_event.is_set():
+            try:
+                logger.info("Connecting to Home Assistant WebSocket...")
+                async with self._session.ws_connect(
+                    SUPERVISOR_WS_URL,
+                    headers=headers,
+                    heartbeat=30,
+                ) as ws:
+                    backoff = 2
+                    async for msg in ws:
+                        if stop_event.is_set():
+                            break
+                        if msg.type != aiohttp.WSMsgType.TEXT:
+                            continue
+                        try:
+                            data = json.loads(msg.data)
+                        except json.JSONDecodeError:
+                            continue
+
+                        msg_type = data.get("type")
+                        if msg_type == "auth_required":
+                            await ws.send_json(
+                                {"type": "auth", "access_token": self.config.supervisor_token}
+                            )
+                        elif msg_type == "auth_ok":
+                            logger.info("Authenticated to HA WebSocket; subscribing to notification actions.")
+                            await ws.send_json(
+                                {
+                                    "id": 1,
+                                    "type": "subscribe_events",
+                                    "event_type": "mobile_app_notification_action",
+                                }
+                            )
+                        elif msg_type == "auth_invalid":
+                            logger.error("HA WebSocket authentication failed: %s", data.get("message"))
+                            return
+                        elif msg_type == "event":
+                            event_data = (data.get("event") or {}).get("data") or {}
+                            action_str = str(event_data.get("action") or "")
+                            reply_text = str(event_data.get("reply_text") or "")
+                            if action_str.startswith("SORTED_"):
+                                logger.info("Received HA notification action: %s", action_str)
+                                try:
+                                    await self.handle_notification_action(
+                                        action_str,
+                                        db,
+                                        reply_text=reply_text,
+                                    )
+                                except ValueError as exc:
+                                    logger.warning("Could not handle action %s: %s", action_str, exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("HA WebSocket disconnected (%s); retrying in %ss.", exc, backoff)
+
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=backoff)
+            except asyncio.TimeoutError:
+                pass
+            backoff = min(backoff * 2, 60)

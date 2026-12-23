@@ -1,0 +1,1323 @@
+/* Sorted — vanilla JS client (relative paths for Home Assistant Ingress) */
+
+const MEMBER_COLORS = [
+  "#4F46E5",
+  "#0D9488",
+  "#E11D48",
+  "#D97706",
+  "#2563EB",
+  "#7C3AED",
+  "#059669",
+  "#DB2777",
+];
+
+const STATUS_LABELS = {
+  pending: "Waiting for reply",
+  accepted: "Accepted",
+  reschedule_requested: "New time suggested",
+  declined: "Can't do it",
+  done: "Done",
+};
+
+const state = {
+  appMode: "dev",
+  currentMember: null,
+  members: [],
+  tasks: [],
+  notifications: [],
+  discovery: { persons: [], notify_services: [] },
+  geminiConfigured: false,
+  geminiModel: "",
+  activeTab: "for_me",
+  selectedAssigneeId: null,
+  openInlinePanel: null, // { taskId, type: 'reschedule' | 'decline' | 'edit' }
+  openNotifReschedule: null, // { logId, action }
+  mediaRecorder: null,
+  audioChunks: [],
+  isRecording: false,
+  toastTimer: null,
+};
+
+const el = (id) => document.getElementById(id);
+
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function getHeaders() {
+  const headers = { "Content-Type": "application/json" };
+  const savedMember = sessionStorage.getItem("sorted_member_id");
+  if (savedMember) {
+    headers["X-Sorted-Member-Id"] = savedMember;
+  }
+  return headers;
+}
+
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    ...options,
+    headers: { ...getHeaders(), ...(options.headers || {}) },
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    // ignore empty body
+  }
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data;
+}
+
+function showToast(message) {
+  const toast = el("toast");
+  toast.textContent = message;
+  toast.hidden = false;
+  clearTimeout(state.toastTimer);
+  state.toastTimer = setTimeout(() => {
+    toast.hidden = true;
+  }, 3200);
+}
+
+// ------------------------------------------------------------------
+// Date Formatting Helpers
+// ------------------------------------------------------------------
+function todayLocalIso() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function addDaysIso(isoDate, days) {
+  const [y, m, d] = isoDate.split("-").map(Number);
+  const dt = new Date(y, m - 1, d + days);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+}
+
+function formatDue(dueAt, allDay) {
+  if (!dueAt) return "Anytime";
+  const datePart = dueAt.slice(0, 10);
+  const timePart = dueAt.includes("T") ? dueAt.split("T")[1].slice(0, 5) : "";
+  const today = todayLocalIso();
+  const tomorrow = addDaysIso(today, 1);
+  const yesterday = addDaysIso(today, -1);
+
+  let dayLabel = "";
+  if (datePart === today) {
+    dayLabel = "Today";
+  } else if (datePart === tomorrow) {
+    dayLabel = "Tomorrow";
+  } else if (datePart === yesterday) {
+    dayLabel = "Yesterday";
+  } else {
+    const [y, m, d] = datePart.split("-").map(Number);
+    const dt = new Date(y, m - 1, d);
+    dayLabel = dt.toLocaleDateString(undefined, {
+      weekday: "short",
+      day: "numeric",
+      month: "short",
+    });
+  }
+
+  if (allDay || !timePart) return dayLabel;
+  return `${dayLabel} · ${timePart}`;
+}
+
+function formatRelativeTime(isoStr) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  const diffMin = Math.round((Date.now() - d.getTime()) / 60000);
+  if (diffMin < 1) return "just now";
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.round(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  return d.toLocaleDateString(undefined, { day: "numeric", month: "short" });
+}
+
+function getWeekBucket(isoStr) {
+  if (!isoStr) return "Earlier";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "Earlier";
+  const now = new Date();
+  const startOfThisWeek = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((now.getDay() + 6) % 7));
+  const startOfLastWeek = new Date(startOfThisWeek.getTime() - 7 * 86400000);
+  if (d >= startOfThisWeek) return "This week";
+  if (d >= startOfLastWeek) return "Last week";
+  return "Earlier";
+}
+
+function isOverdue(task) {
+  if (task.status === "done" || !task.due_at) return false;
+  const datePart = task.due_at.slice(0, 10);
+  const today = todayLocalIso();
+  if (datePart < today) return true;
+  if (datePart === today && !task.all_day && task.due_at.includes("T")) {
+    const now = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    const nowStr = `${today}T${pad(now.getHours())}:${pad(now.getMinutes())}`;
+    return task.due_at.slice(0, 16) < nowStr;
+  }
+  return false;
+}
+
+// ------------------------------------------------------------------
+// Bootstrap & Refresh
+// ------------------------------------------------------------------
+async function loadBootstrap() {
+  try {
+    const data = await api("api/bootstrap");
+    state.appMode = data.app_mode;
+    state.members = data.members || [];
+    state.currentMember = data.current_member;
+    state.tasks = data.tasks || [];
+    state.notifications = data.notifications || [];
+    state.geminiConfigured = Boolean(data.gemini_configured);
+    state.geminiModel = data.gemini_model || "";
+
+    if (state.currentMember && !state.selectedAssigneeId) {
+      const other = state.members.find((m) => m.id !== state.currentMember.id);
+      state.selectedAssigneeId = (other || state.currentMember).id;
+    }
+
+    renderHeader();
+    renderTimeline();
+    renderNotifications();
+  } catch (err) {
+    showToast(err.message || "Could not load Sorted.");
+  }
+}
+
+async function refreshTasksAndNotifs() {
+  const [tasksData, notifData] = await Promise.all([
+    api("api/tasks"),
+    api("api/notifications?limit=30"),
+  ]);
+  state.tasks = tasksData.tasks || [];
+  state.notifications = notifData.notifications || [];
+  renderHeader();
+  renderTimeline();
+  renderNotifications();
+}
+
+function getMyNotifications() {
+  return state.notifications.filter(
+    (n) => !state.currentMember || n.member_id === state.currentMember.id
+  );
+}
+
+// ------------------------------------------------------------------
+// Header & Member Switcher
+// ------------------------------------------------------------------
+function renderHeader() {
+  const badge = el("modeBadge");
+  badge.hidden = state.appMode !== "dev";
+
+  const dot = el("currentMemberDot");
+  const nameEl = el("currentMemberName");
+  if (state.currentMember) {
+    dot.style.background = state.currentMember.color;
+    nameEl.textContent = state.currentMember.name;
+  } else {
+    dot.style.background = "#94A3B8";
+    nameEl.textContent = "Add parent";
+  }
+
+  const unhandledCount = getMyNotifications().filter(
+    (n) => !n.handled && n.actions && n.actions.length > 0
+  ).length;
+  const notifBadge = el("notifBadge");
+  if (unhandledCount > 0) {
+    notifBadge.textContent = String(unhandledCount);
+    notifBadge.hidden = false;
+  } else {
+    notifBadge.hidden = true;
+  }
+
+  const popover = el("memberPopover");
+  popover.innerHTML = state.members
+    .map(
+      (m) => `
+      <button type="button" class="popover-item ${state.currentMember && m.id === state.currentMember.id ? "is-active" : ""}" data-switch-member="${m.id}">
+        <span class="dot" style="background:${escapeHtml(m.color)}"></span>
+        <span>${escapeHtml(m.name)}</span>
+      </button>`
+    )
+    .join("");
+}
+
+function toggleMemberPopover() {
+  const pop = el("memberPopover");
+  pop.hidden = !pop.hidden;
+}
+
+// ------------------------------------------------------------------
+// Capture / Parse / Confirm Card
+// ------------------------------------------------------------------
+function renderAssigneePills() {
+  const container = el("confirmAssignees");
+  container.innerHTML = state.members
+    .map((m) => {
+      const selected = m.id === state.selectedAssigneeId;
+      return `
+        <button
+          type="button"
+          class="assignee-pill ${selected ? "is-selected" : ""}"
+          style="--pill-color:${escapeHtml(m.color)}"
+          data-pick-assignee="${m.id}"
+        >
+          <span class="dot" style="background:${escapeHtml(m.color)}"></span>
+          ${escapeHtml(m.name)}
+        </button>`;
+    })
+    .join("");
+
+  const saveBtn = el("confirmSaveBtn");
+  if (state.currentMember && state.selectedAssigneeId === state.currentMember.id) {
+    saveBtn.textContent = "Save for me";
+  } else {
+    const assignee = state.members.find((m) => m.id === state.selectedAssigneeId);
+    saveBtn.textContent = assignee ? `Hand off to ${assignee.name}` : "Save task";
+  }
+}
+
+function openConfirmCard(parsed = {}, sourceLabel = "Check details before saving") {
+  el("confirmSourceLabel").textContent = sourceLabel;
+  const warnEl = el("confirmWarning");
+  if (parsed.warning) {
+    warnEl.textContent = parsed.warning;
+    warnEl.hidden = false;
+  } else {
+    warnEl.hidden = true;
+  }
+
+  el("confirmTitle").value = parsed.title || "";
+  el("confirmNotes").value = parsed.notes || "";
+  el("confirmLocation").value = parsed.location || "";
+
+  if (parsed.assigned_to_id) {
+    state.selectedAssigneeId = parsed.assigned_to_id;
+  } else if (state.currentMember) {
+    const other = state.members.find((m) => m.id !== state.currentMember.id);
+    state.selectedAssigneeId = (other || state.currentMember).id;
+  }
+
+  const dueAt = parsed.due_at || "";
+  if (dueAt) {
+    el("confirmDate").value = dueAt.slice(0, 10);
+    el("confirmTime").value = dueAt.includes("T") ? dueAt.split("T")[1].slice(0, 5) : "";
+  } else {
+    el("confirmDate").value = "";
+    el("confirmTime").value = "";
+  }
+
+  const allDay = Boolean(parsed.all_day || (dueAt && !dueAt.includes("T")));
+  el("confirmAllDay").checked = allDay;
+  el("confirmTimeField").hidden = allDay;
+
+  renderAssigneePills();
+  el("confirmCard").hidden = false;
+  el("confirmTitle").focus();
+}
+
+function closeConfirmCard() {
+  el("confirmCard").hidden = true;
+}
+
+async function handleParseText() {
+  const input = el("captureInput");
+  const text = input.value.trim();
+  if (!text) {
+    openConfirmCard({}, "New task");
+    return;
+  }
+  const btn = el("parseBtn");
+  btn.disabled = true;
+  btn.textContent = "Sorting…";
+  try {
+    const parsed = await api("api/parse", {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    });
+    const label =
+      parsed.parsed_by === "gemini"
+        ? "Sorted by Gemini — tap to confirm"
+        : "Sorted locally — tap to confirm";
+    openConfirmCard(parsed, label);
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Sort";
+  }
+}
+
+async function toggleRecording() {
+  const micBtn = el("micBtn");
+  const hint = el("captureHint");
+
+  if (state.isRecording && state.mediaRecorder) {
+    state.mediaRecorder.stop();
+    return;
+  }
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    showToast("Microphone recording requires HTTPS or localhost.");
+    return;
+  }
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    state.audioChunks = [];
+    const mimeType = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
+    const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
+    state.mediaRecorder = recorder;
+    state.isRecording = true;
+    micBtn.classList.add("is-recording");
+    hint.textContent = "Listening… tap the mic again when done.";
+
+    recorder.ondataavailable = (ev) => {
+      if (ev.data.size > 0) state.audioChunks.push(ev.data);
+    };
+
+    recorder.onstop = async () => {
+      state.isRecording = false;
+      micBtn.classList.remove("is-recording");
+      hint.textContent = "Transcribing & sorting voice note…";
+      stream.getTracks().forEach((t) => t.stop());
+
+      const blob = new Blob(state.audioChunks, { type: recorder.mimeType || "audio/webm" });
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const result = String(reader.result || "");
+          resolve(result.includes(",") ? result.split(",", 2)[1] : result);
+        };
+        reader.onerror = reject;
+        reader.readAsDataURL(blob);
+      });
+
+      try {
+        const parsed = await api("api/parse", {
+          method: "POST",
+          body: JSON.stringify({
+            audio_base64: base64,
+            audio_mime: blob.type || "audio/webm",
+          }),
+        });
+        el("captureInput").value = parsed.transcript || "";
+        openConfirmCard(parsed, "Heard & sorted — tap to confirm");
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        hint.textContent = "Say it, it’s sorted — preview before handing off.";
+      }
+    };
+
+    recorder.start();
+  } catch (err) {
+    showToast("Could not access microphone.");
+    state.isRecording = false;
+    micBtn.classList.remove("is-recording");
+  }
+}
+
+async function handleSaveConfirmedTask() {
+  const title = el("confirmTitle").value.trim();
+  if (!title) {
+    showToast("Please enter a task title.");
+    el("confirmTitle").focus();
+    return;
+  }
+  const assignedTo = state.selectedAssigneeId || (state.currentMember && state.currentMember.id);
+  if (!assignedTo) {
+    showToast("Add a household member in Settings first.");
+    return;
+  }
+
+  const dateVal = el("confirmDate").value;
+  const timeVal = el("confirmTime").value;
+  const allDay = el("confirmAllDay").checked || !timeVal;
+  let dueAt = null;
+  if (dateVal) {
+    dueAt = allDay ? dateVal : `${dateVal}T${timeVal}`;
+  }
+
+  const btn = el("confirmSaveBtn");
+  btn.disabled = true;
+  try {
+    await api("api/tasks", {
+      method: "POST",
+      body: JSON.stringify({
+        title,
+        notes: el("confirmNotes").value.trim(),
+        location: el("confirmLocation").value.trim(),
+        assigned_to: assignedTo,
+        created_by: state.currentMember ? state.currentMember.id : assignedTo,
+        due_at: dueAt,
+        all_day: allDay,
+      }),
+    });
+    el("captureInput").value = "";
+    closeConfirmCard();
+    await refreshTasksAndNotifs();
+
+    const assignee = state.members.find((m) => m.id === assignedTo);
+    if (state.currentMember && assignedTo !== state.currentMember.id && assignee) {
+      showToast(`Handed off to ${assignee.name}`);
+      state.activeTab = "sent";
+      updateTabsUI();
+      renderTimeline();
+    } else {
+      showToast("Saved to For Me");
+    }
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ------------------------------------------------------------------
+// Timeline Rendering
+// ------------------------------------------------------------------
+function updateTabsUI() {
+  document.querySelectorAll(".tab").forEach((btn) => {
+    const active = btn.dataset.tab === state.activeTab;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+}
+
+function getFilteredTasks() {
+  const meId = state.currentMember ? state.currentMember.id : null;
+  const forMe = state.tasks.filter((t) => t.status !== "done" && t.assigned_to === meId);
+  const sent = state.tasks.filter(
+    (t) => t.status !== "done" && t.created_by === meId && t.assigned_to !== meId
+  );
+  const everyone = state.tasks.filter((t) => t.status !== "done");
+  const done = state.tasks
+    .filter((t) => t.status === "done")
+    .sort((a, b) => String(b.completed_at || "").localeCompare(String(a.completed_at || "")));
+
+  el("countForMe").textContent = String(forMe.length);
+  el("countSent").textContent = String(sent.length);
+  el("countEveryone").textContent = String(everyone.length);
+  el("countDone").textContent = String(done.length);
+
+  if (state.activeTab === "for_me") return forMe;
+  if (state.activeTab === "sent") return sent;
+  if (state.activeTab === "everyone") return everyone;
+  return done;
+}
+
+function groupTasks(tasks) {
+  if (state.activeTab === "done") {
+    const order = ["This week", "Last week", "Earlier"];
+    const buckets = new Map(order.map((k) => [k, []]));
+    for (const task of tasks) {
+      buckets.get(getWeekBucket(task.completed_at)).push(task);
+    }
+    return order
+      .map((label) => ({ label, items: buckets.get(label), overdue: false }))
+      .filter((g) => g.items.length > 0);
+  }
+
+  const today = todayLocalIso();
+  const tomorrow = addDaysIso(today, 1);
+  const buckets = [
+    { key: "overdue", label: "Overdue", items: [], overdue: true },
+    { key: "today", label: "Today", items: [], overdue: false },
+    { key: "tomorrow", label: "Tomorrow", items: [], overdue: false },
+    { key: "upcoming", label: "Upcoming", items: [], overdue: false },
+    { key: "anytime", label: "Anytime", items: [], overdue: false },
+  ];
+  const map = Object.fromEntries(buckets.map((b) => [b.key, b]));
+
+  for (const task of tasks) {
+    if (!task.due_at) {
+      map.anytime.items.push(task);
+    } else if (isOverdue(task)) {
+      map.overdue.items.push(task);
+    } else {
+      const datePart = task.due_at.slice(0, 10);
+      if (datePart === today) map.today.items.push(task);
+      else if (datePart === tomorrow) map.tomorrow.items.push(task);
+      else map.upcoming.items.push(task);
+    }
+  }
+  return buckets.filter((g) => g.items.length > 0);
+}
+
+function renderTaskCard(task) {
+  const meId = state.currentMember ? state.currentMember.id : null;
+  const isAssignee = task.assigned_to === meId;
+  const isCreator = task.created_by === meId;
+  const isShared = task.created_by !== task.assigned_to;
+  const isDone = task.status === "done";
+
+  const dueText = isDone
+    ? `Done ${formatRelativeTime(task.completed_at)}`
+    : formatDue(task.due_at, task.all_day);
+
+  const personMeta =
+    task.created_by === task.assigned_to
+      ? `<span class="meta-person"><span class="dot" style="background:${escapeHtml(task.assigned_to_color)}"></span>${escapeHtml(task.assigned_to_name)}</span>`
+      : `<span class="meta-person"><span class="dot" style="background:${escapeHtml(task.created_by_color)}"></span>${escapeHtml(task.created_by_name)} → <span class="dot" style="background:${escapeHtml(task.assigned_to_color)}"></span>${escapeHtml(task.assigned_to_name)}</span>`;
+
+  const locationMeta = task.location ? `<span>📍 ${escapeHtml(task.location)}</span>` : "";
+  const notesHtml = task.notes ? `<p class="task-notes">${escapeHtml(task.notes)}</p>` : "";
+
+  let statusCallout = "";
+  const proposerIsMe = task.proposed_by != null && task.proposed_by === meId;
+  const canApproveReschedule =
+    task.proposed_by != null
+      ? meId !== task.proposed_by && (isCreator || isAssignee)
+      : isCreator;
+
+  if (task.status === "reschedule_requested" && task.proposed_due_at) {
+    const proposedText = formatDue(task.proposed_due_at, task.proposed_due_at.length === 10);
+    const otherName = isCreator ? task.assigned_to_name : task.created_by_name;
+    const noteSuffix = task.status_note ? ` — "${escapeHtml(task.status_note)}"` : "";
+    if (proposerIsMe) {
+      statusCallout = `<div class="task-proposal"><strong>You suggested a new time:</strong> ${escapeHtml(proposedText)}${noteSuffix} <em>(waiting for ${escapeHtml(otherName)} to approve)</em></div>`;
+    } else {
+      const proposerLabel = task.proposed_by_name || "Partner";
+      statusCallout = `<div class="task-proposal"><strong>${escapeHtml(proposerLabel)} suggested a new time:</strong> ${escapeHtml(proposedText)}${noteSuffix}</div>`;
+    }
+  } else if (task.status === "declined") {
+    statusCallout = `<div class="task-decline-note"><strong>${escapeHtml(task.assigned_to_name)} can't do this one</strong>${task.status_note ? ` — "${escapeHtml(task.status_note)}"` : ""}</div>`;
+  }
+
+  const actions = [];
+  if (isDone) {
+    actions.push(`<button class="btn btn-secondary btn-sm" data-task-action="reopen" data-task-id="${task.id}">Reopen</button>`);
+    actions.push(`<button class="btn btn-ghost btn-sm" data-delete-task="${task.id}">Delete</button>`);
+  } else {
+    if (isAssignee && task.status === "pending") {
+      actions.push(`<button class="btn btn-success btn-sm" data-task-action="accept" data-task-id="${task.id}">Accept</button>`);
+    }
+    if (task.status === "reschedule_requested" && canApproveReschedule) {
+      actions.push(`<button class="btn btn-success btn-sm" data-task-action="accept_reschedule" data-task-id="${task.id}">Approve new time</button>`);
+    }
+    if (isAssignee) {
+      actions.push(`<button class="btn btn-primary btn-sm" data-task-action="done" data-task-id="${task.id}">Done</button>`);
+    }
+    actions.push(`<button class="btn btn-warn btn-sm" data-open-panel="reschedule" data-task-id="${task.id}">Reschedule</button>`);
+    if (isAssignee && task.status !== "declined") {
+      actions.push(`<button class="btn btn-danger btn-sm" data-open-panel="decline" data-task-id="${task.id}">Can't do it</button>`);
+    }
+    if (task.status === "declined" && !isAssignee) {
+      actions.push(`<button class="btn btn-success btn-sm" data-take-back="${task.id}">I'll do it</button>`);
+    }
+    actions.push(`<button class="btn btn-secondary btn-sm" data-open-panel="edit" data-task-id="${task.id}">Edit</button>`);
+    if (!isShared || isCreator) {
+      actions.push(`<button class="btn btn-ghost btn-sm" data-delete-task="${task.id}">Delete</button>`);
+    }
+  }
+
+  let inlinePanel = "";
+  if (state.openInlinePanel && state.openInlinePanel.taskId === task.id) {
+    if (state.openInlinePanel.type === "edit") {
+      const defDate = task.due_at ? task.due_at.slice(0, 10) : "";
+      const defTime = task.due_at && task.due_at.includes("T") ? task.due_at.split("T")[1].slice(0, 5) : "";
+      const isAllDay = Boolean(task.all_day || (task.due_at && !task.due_at.includes("T")));
+      const memberOptions = state.members
+        .map(
+          (m) =>
+            `<option value="${m.id}" ${m.id === task.assigned_to ? "selected" : ""}>${escapeHtml(m.name)}</option>`
+        )
+        .join("");
+      const assigneeField =
+        !isShared || isCreator
+          ? `<label class="field"><span>Who’s handling it?</span><select id="editAssignee_${task.id}">${memberOptions}</select></label>`
+          : "";
+      const scheduleFields = isShared
+        ? `<div class="capture-hint">Date &amp; time changes on shared tasks go through <strong>Reschedule</strong>.</div>`
+        : `<div class="field-row">
+            <label class="field"><span>Date</span><input type="date" id="editDate_${task.id}" value="${escapeHtml(defDate)}"></label>
+            <label class="field" id="editTimeField_${task.id}" ${isAllDay ? "hidden" : ""}><span>Time</span><input type="time" id="editTime_${task.id}" value="${escapeHtml(defTime)}"></label>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="editAllDay_${task.id}" data-edit-all-day="${task.id}" ${isAllDay ? "checked" : ""}>
+            <span>All day (no specific time)</span>
+          </label>`;
+      inlinePanel = `
+        <div class="inline-panel">
+          <label class="field"><span>Task</span><input type="text" id="editTitle_${task.id}" value="${escapeHtml(task.title)}"></label>
+          ${assigneeField}
+          ${scheduleFields}
+          <div class="field-row">
+            <label class="field"><span>Notes</span><input type="text" id="editNotes_${task.id}" value="${escapeHtml(task.notes || "")}"></label>
+            <label class="field"><span>Location</span><input type="text" id="editLocation_${task.id}" value="${escapeHtml(task.location || "")}"></label>
+          </div>
+          <div class="confirm-actions">
+            <button class="btn btn-ghost btn-sm" data-close-panel="1">Cancel</button>
+            <button class="btn btn-primary btn-sm" data-submit-edit="${task.id}">Save changes</button>
+          </div>
+        </div>`;
+    } else if (state.openInlinePanel.type === "reschedule") {
+      const defDate = task.due_at ? task.due_at.slice(0, 10) : addDaysIso(todayLocalIso(), 1);
+      const defTime = task.due_at && task.due_at.includes("T") ? task.due_at.split("T")[1].slice(0, 5) : "";
+      inlinePanel = `
+        <div class="inline-panel">
+          <div class="field-row">
+            <label class="field"><span>New date</span><input type="date" id="reschedDate_${task.id}" value="${escapeHtml(defDate)}"></label>
+            <label class="field"><span>New time (optional)</span><input type="time" id="reschedTime_${task.id}" value="${escapeHtml(defTime)}"></label>
+          </div>
+          <label class="field"><span>Note (optional)</span><input type="text" id="reschedNote_${task.id}" placeholder="e.g. Back late from work"></label>
+          <div class="confirm-actions">
+            <button class="btn btn-ghost btn-sm" data-close-panel="1">Cancel</button>
+            <button class="btn btn-primary btn-sm" data-submit-reschedule="${task.id}">Suggest time</button>
+          </div>
+        </div>`;
+    } else if (state.openInlinePanel.type === "decline") {
+      inlinePanel = `
+        <div class="inline-panel">
+          <label class="field"><span>Quick note (optional)</span><input type="text" id="declineNote_${task.id}" placeholder="e.g. Clashes with my call"></label>
+          <div class="confirm-actions">
+            <button class="btn btn-ghost btn-sm" data-close-panel="1">Cancel</button>
+            <button class="btn btn-danger btn-sm" data-submit-decline="${task.id}">Send back</button>
+          </div>
+        </div>`;
+    }
+  }
+
+  return `
+    <article class="task-card ${isDone ? "is-done" : ""}" style="--card-color:${escapeHtml(task.assigned_to_color)}">
+      <div class="task-top">
+        <h3 class="task-title">${escapeHtml(task.title)}</h3>
+        <span class="status-chip status-${escapeHtml(task.status)}">${escapeHtml(STATUS_LABELS[task.status] || task.status)}</span>
+      </div>
+      <div class="task-meta">
+        <span>🕒 ${escapeHtml(dueText)}</span>
+        ${personMeta}
+        ${locationMeta}
+      </div>
+      ${notesHtml}
+      ${statusCallout}
+      <div class="task-actions">${actions.join("")}</div>
+      ${inlinePanel}
+    </article>`;
+}
+
+function renderTimeline() {
+  const container = el("timelineContainer");
+  const filtered = getFilteredTasks();
+
+  if (filtered.length === 0) {
+    const emptyCopy = {
+      for_me: ["Nothing waiting on you", "Enjoy the breather — new handoffs will pop up here."],
+      sent: ["No open handoffs", "Use the box above to hand off a task without nagging."],
+      everyone: ["All clear across the house", "Add your first task above to get started."],
+      done: ["No completed tasks yet", "Completed cards stay here so you can see what got sorted."],
+    }[state.activeTab];
+    container.innerHTML = `<div class="empty-state"><strong>${escapeHtml(emptyCopy[0])}</strong>${escapeHtml(emptyCopy[1])}</div>`;
+    return;
+  }
+
+  const groups = groupTasks(filtered);
+  container.innerHTML = groups
+    .map(
+      (g) => `
+      <section>
+        <h2 class="group-heading ${g.overdue ? "is-overdue" : ""}">${escapeHtml(g.label)}</h2>
+        <div class="group-list">${g.items.map(renderTaskCard).join("")}</div>
+      </section>`
+    )
+    .join("");
+}
+
+// ------------------------------------------------------------------
+// Notifications Drawer
+// ------------------------------------------------------------------
+function renderNotifications() {
+  const list = el("notifList");
+  const titleEl = el("notifDrawerTitle");
+  const sub = el("notifDrawerSub");
+  const activeName = state.currentMember ? state.currentMember.name : "";
+  titleEl.textContent = activeName ? `${activeName}'s Notifications` : "Push Notifications";
+  sub.textContent =
+    state.appMode === "dev"
+      ? `Simulated phone notifications for ${activeName || "this parent"} — switch parent at the top right to see the other phone.`
+      : "Recent Home Assistant notifications sent by Sorted.";
+
+  const myNotifs = getMyNotifications();
+  if (!myNotifs.length) {
+    list.innerHTML = `<div class="empty-state"><strong>No notifications yet</strong>Hand off a task to see push notifications appear here.</div>`;
+    return;
+  }
+
+  list.innerHTML = myNotifs
+    .map((n) => {
+      let actionBtns = "";
+      if (n.handled && n.resolved_label) {
+        actionBtns = `<div class="notif-actions"><span class="status-chip status-done">✓ ${escapeHtml(n.resolved_label)}</span></div>`;
+      } else if ((n.actions || []).length) {
+        if (n.handled) {
+          actionBtns = `<div class="notif-actions"><span class="status-chip status-done">✓ Handled</span></div>`;
+        } else {
+          actionBtns = `<div class="notif-actions">${n.actions
+            .map(
+              (a) =>
+                `<button class="btn btn-secondary btn-sm" data-notif-action="${escapeHtml(a.action)}" data-notif-id="${n.id}">${escapeHtml(a.title)}</button>`
+            )
+            .join("")}</div>`;
+        }
+      }
+      let inlineResched = "";
+      if (
+        state.openNotifReschedule &&
+        state.openNotifReschedule.logId === n.id &&
+        !n.handled
+      ) {
+        const defDate = addDaysIso(todayLocalIso(), 1);
+        inlineResched = `
+          <div class="inline-panel">
+            <label class="field">
+              <span>Quick reply (like on your lock screen)</span>
+              <input type="text" id="notifReschedText_${n.id}" placeholder="e.g. tomorrow 6pm or in 1 hour">
+            </label>
+            <div class="field-row">
+              <label class="field"><span>Or pick date</span><input type="date" id="notifReschedDate_${n.id}" value="${escapeHtml(defDate)}"></label>
+              <label class="field"><span>Time (optional)</span><input type="time" id="notifReschedTime_${n.id}"></label>
+            </div>
+            <label class="field"><span>Note (optional)</span><input type="text" id="notifReschedNote_${n.id}" placeholder="e.g. Running late"></label>
+            <div class="confirm-actions">
+              <button class="btn btn-ghost btn-sm" data-close-notif-resched="1">Cancel</button>
+              <button class="btn btn-primary btn-sm" data-submit-notif-resched="${n.id}" data-notif-resched-action="${escapeHtml(state.openNotifReschedule.action)}">Suggest time</button>
+            </div>
+          </div>`;
+      }
+      return `
+        <div class="notif-card ${n.handled ? "is-handled" : ""}">
+          <div class="notif-meta">
+            <span class="meta-person"><span class="dot" style="background:${escapeHtml(n.member_color)}"></span>To ${escapeHtml(n.member_name || "Household")}</span>
+            <span>${escapeHtml(formatRelativeTime(n.created_at))}</span>
+          </div>
+          <p class="notif-title">${escapeHtml(n.title)}</p>
+          <p class="notif-msg">${escapeHtml(n.message)}</p>
+          ${actionBtns}
+          ${inlineResched}
+        </div>`;
+    })
+    .join("");
+}
+
+// ------------------------------------------------------------------
+// Settings Modal
+// ------------------------------------------------------------------
+function renderGeminiSettings() {
+  const banner = el("geminiStatusBanner");
+  if (state.geminiConfigured) {
+    banner.innerHTML = `<strong>Gemini voice &amp; text parsing active</strong> (${escapeHtml(state.geminiModel)}).`;
+  } else {
+    banner.innerHTML = `<strong>Gemini API key not set</strong> — using the built-in quick text parser. Add a free Google AI Studio key ${state.appMode === "dev" ? "below" : "in the Sorted add-on configuration"} to enable smarter parsing &amp; voice notes.`;
+  }
+  const form = el("geminiSettingsForm");
+  form.hidden = state.appMode === "ha";
+  if (state.appMode !== "ha") {
+    el("geminiModelInput").value = state.geminiModel || "";
+    el("geminiClearBtn").hidden = !state.geminiConfigured;
+  }
+}
+
+async function openSettingsModal() {
+  el("settingsBackdrop").hidden = false;
+  renderGeminiSettings();
+  try {
+    state.discovery = await api("api/ha/discovery");
+  } catch {
+    state.discovery = { persons: [], notify_services: [] };
+  }
+  renderMembersSettings();
+}
+
+function renderMembersSettings() {
+  const container = el("membersSettingsList");
+  const services = state.discovery.notify_services || [];
+
+  container.innerHTML = state.members
+    .map((m) => {
+      const swatches = MEMBER_COLORS.map(
+        (c) =>
+          `<button type="button" class="swatch ${m.color.toLowerCase() === c.toLowerCase() ? "is-selected" : ""}" style="background:${c}" data-member-color="${c}" data-member-id="${m.id}" aria-label="Color ${c}"></button>`
+      ).join("");
+
+      const serviceOptions = [
+        `<option value="">— Not set —</option>`,
+        ...services.map(
+          (svc) =>
+            `<option value="${escapeHtml(svc)}" ${m.notify_service === svc ? "selected" : ""}>notify.${escapeHtml(svc)}</option>`
+        ),
+      ];
+      if (m.notify_service && !services.includes(m.notify_service)) {
+        serviceOptions.push(
+          `<option value="${escapeHtml(m.notify_service)}" selected>notify.${escapeHtml(m.notify_service)}</option>`
+        );
+      }
+
+      return `
+        <div class="member-settings-card" data-member-card="${m.id}">
+          <div class="member-settings-head">
+            <strong class="meta-person"><span class="dot" style="background:${escapeHtml(m.color)}"></span>${escapeHtml(m.name)}</strong>
+            ${state.members.length > 1 ? `<button type="button" class="btn btn-ghost btn-sm" data-delete-member="${m.id}">Remove</button>` : ""}
+          </div>
+          <div class="swatch-row">${swatches}</div>
+          <div class="field-row">
+            <label class="field">
+              <span>Name</span>
+              <input type="text" data-member-field="name" value="${escapeHtml(m.name)}">
+            </label>
+            <label class="field">
+              <span>HA Username (for Ingress)</span>
+              <input type="text" data-member-field="ha_user_name" value="${escapeHtml(m.ha_user_name)}" placeholder="e.g. alex">
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field">
+              <span>Phone notification service</span>
+              <select data-member-field="notify_service">${serviceOptions.join("")}</select>
+            </label>
+            <label class="field">
+              <span>Morning digest time</span>
+              <input type="time" data-member-field="morning_digest_time" value="${escapeHtml(m.morning_digest_time || "07:30")}">
+            </label>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" data-member-field="remind_evening_before" ${m.remind_evening_before ? "checked" : ""}>
+            <span>Remind evening before (8 PM)</span>
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" data-member-field="remind_hour_before" ${m.remind_hour_before ? "checked" : ""}>
+            <span>Remind 1 hour before timed tasks</span>
+          </label>
+          <div class="confirm-actions">
+            <button type="button" class="btn btn-primary btn-sm" data-save-member="${m.id}">Save ${escapeHtml(m.name)}</button>
+          </div>
+        </div>`;
+    })
+    .join("");
+}
+
+// ------------------------------------------------------------------
+// Event Wiring
+// ------------------------------------------------------------------
+function initEvents() {
+  el("memberSwitcherBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMemberPopover();
+  });
+
+  document.addEventListener("click", (e) => {
+    const pop = el("memberPopover");
+    if (!pop.hidden && !pop.contains(e.target) && e.target !== el("memberSwitcherBtn")) {
+      pop.hidden = true;
+    }
+
+    const switchBtn = e.target.closest("[data-switch-member]");
+    if (switchBtn) {
+      const id = Number(switchBtn.dataset.switchMember);
+      sessionStorage.setItem("sorted_member_id", String(id));
+      pop.hidden = true;
+      state.selectedAssigneeId = null;
+      loadBootstrap();
+      return;
+    }
+
+    const assigneeBtn = e.target.closest("[data-pick-assignee]");
+    if (assigneeBtn) {
+      state.selectedAssigneeId = Number(assigneeBtn.dataset.pickAssignee);
+      renderAssigneePills();
+      return;
+    }
+
+    const actionBtn = e.target.closest("[data-task-action]");
+    if (actionBtn) {
+      const taskId = Number(actionBtn.dataset.taskId);
+      const action = actionBtn.dataset.taskAction;
+      api(`api/tasks/${taskId}/action`, {
+        method: "POST",
+        body: JSON.stringify({ action }),
+      })
+        .then(async () => {
+          state.openInlinePanel = null;
+          await refreshTasksAndNotifs();
+          const msgs = {
+            accept: "Task accepted",
+            done: "Marked done!",
+            reopen: "Task reopened",
+            accept_reschedule: "New time approved",
+          };
+          showToast(msgs[action] || "Updated");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const takeBackBtn = e.target.closest("[data-take-back]");
+    if (takeBackBtn && state.currentMember) {
+      const taskId = Number(takeBackBtn.dataset.takeBack);
+      api(`api/tasks/${taskId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ assigned_to: state.currentMember.id }),
+      })
+        .then(async () => {
+          await refreshTasksAndNotifs();
+          showToast("You've got this one — moved to For Me");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const editSaveBtn = e.target.closest("[data-submit-edit]");
+    if (editSaveBtn) {
+      const taskId = Number(editSaveBtn.dataset.submitEdit);
+      const title = el(`editTitle_${taskId}`).value.trim();
+      if (!title) {
+        showToast("Please enter a task title.");
+        return;
+      }
+      const payload = {
+        title,
+        notes: el(`editNotes_${taskId}`).value.trim(),
+        location: el(`editLocation_${taskId}`).value.trim(),
+      };
+      const assigneeEl = el(`editAssignee_${taskId}`);
+      if (assigneeEl) {
+        payload.assigned_to = Number(assigneeEl.value);
+      }
+      const dateEl = el(`editDate_${taskId}`);
+      const timeEl = el(`editTime_${taskId}`);
+      const allDayEl = el(`editAllDay_${taskId}`);
+      if (dateEl && allDayEl) {
+        const dateVal = dateEl.value;
+        const timeVal = timeEl ? timeEl.value : "";
+        const allDay = allDayEl.checked || !timeVal;
+        payload.due_at = dateVal ? (allDay ? dateVal : `${dateVal}T${timeVal}`) : null;
+        payload.all_day = allDay;
+      }
+      api(`api/tasks/${taskId}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      })
+        .then(async () => {
+          state.openInlinePanel = null;
+          await refreshTasksAndNotifs();
+          showToast("Task updated");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const openPanelBtn = e.target.closest("[data-open-panel]");
+    if (openPanelBtn) {
+      state.openInlinePanel = {
+        taskId: Number(openPanelBtn.dataset.taskId),
+        type: openPanelBtn.dataset.openPanel,
+      };
+      renderTimeline();
+      return;
+    }
+
+    if (e.target.closest("[data-close-panel]")) {
+      state.openInlinePanel = null;
+      renderTimeline();
+      return;
+    }
+
+    const reschedBtn = e.target.closest("[data-submit-reschedule]");
+    if (reschedBtn) {
+      const taskId = Number(reschedBtn.dataset.submitReschedule);
+      const dateVal = el(`reschedDate_${taskId}`).value;
+      const timeVal = el(`reschedTime_${taskId}`).value;
+      const note = el(`reschedNote_${taskId}`).value.trim();
+      if (!dateVal) {
+        showToast("Pick a suggested date.");
+        return;
+      }
+      const proposed = timeVal ? `${dateVal}T${timeVal}` : dateVal;
+      api(`api/tasks/${taskId}/action`, {
+        method: "POST",
+        body: JSON.stringify({
+          action: "propose_reschedule",
+          proposed_due_at: proposed,
+          note,
+        }),
+      })
+        .then(async () => {
+          state.openInlinePanel = null;
+          await refreshTasksAndNotifs();
+          showToast("Suggested a new time");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const declineBtn = e.target.closest("[data-submit-decline]");
+    if (declineBtn) {
+      const taskId = Number(declineBtn.dataset.submitDecline);
+      const note = el(`declineNote_${taskId}`).value.trim();
+      api(`api/tasks/${taskId}/action`, {
+        method: "POST",
+        body: JSON.stringify({ action: "decline", note }),
+      })
+        .then(async () => {
+          state.openInlinePanel = null;
+          await refreshTasksAndNotifs();
+          showToast("Let them know you can't do this one");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const delBtn = e.target.closest("[data-delete-task]");
+    if (delBtn) {
+      const taskId = Number(delBtn.dataset.deleteTask);
+      api(`api/tasks/${taskId}`, { method: "DELETE" })
+        .then(async () => {
+          await refreshTasksAndNotifs();
+          showToast("Task deleted");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    if (e.target.closest("[data-close-notif-resched]")) {
+      state.openNotifReschedule = null;
+      renderNotifications();
+      return;
+    }
+
+    const submitNotifReschedBtn = e.target.closest("[data-submit-notif-resched]");
+    if (submitNotifReschedBtn) {
+      const logId = Number(submitNotifReschedBtn.dataset.submitNotifResched);
+      const action = submitNotifReschedBtn.dataset.notifReschedAction;
+      const replyText = el(`notifReschedText_${logId}`).value.trim();
+      const dateVal = el(`notifReschedDate_${logId}`).value;
+      const timeVal = el(`notifReschedTime_${logId}`).value;
+      const note = el(`notifReschedNote_${logId}`).value.trim();
+      const payload = { action, log_id: logId, note };
+      if (replyText) {
+        payload.reply_text = replyText;
+      } else if (dateVal) {
+        payload.proposed_due_at = timeVal ? `${dateVal}T${timeVal}` : dateVal;
+      } else {
+        showToast("Type a time (e.g. 'tomorrow 6pm') or pick a date.");
+        return;
+      }
+      submitNotifReschedBtn.disabled = true;
+      api("api/dev/notification-action", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      })
+        .then(async () => {
+          state.openNotifReschedule = null;
+          await refreshTasksAndNotifs();
+          showToast("Suggested a new time");
+        })
+        .catch((err) => {
+          showToast(err.message);
+          submitNotifReschedBtn.disabled = false;
+        });
+      return;
+    }
+
+    const notifActionBtn = e.target.closest("[data-notif-action]");
+    if (notifActionBtn) {
+      const action = notifActionBtn.dataset.notifAction;
+      const logId = Number(notifActionBtn.dataset.notifId);
+      if (action.startsWith("SORTED_RESCHEDULE_")) {
+        state.openNotifReschedule = { logId, action };
+        renderNotifications();
+        const textEl = el(`notifReschedText_${logId}`);
+        if (textEl) textEl.focus();
+        return;
+      }
+      api("api/dev/notification-action", {
+        method: "POST",
+        body: JSON.stringify({ action, log_id: logId }),
+      })
+        .then(async () => {
+          state.openNotifReschedule = null;
+          await refreshTasksAndNotifs();
+          showToast("Notification action handled!");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const swatchBtn = e.target.closest("[data-member-color]");
+    if (swatchBtn) {
+      const id = Number(swatchBtn.dataset.memberId);
+      const color = swatchBtn.dataset.memberColor;
+      const member = state.members.find((m) => m.id === id);
+      if (member) {
+        member.color = color;
+        renderMembersSettings();
+      }
+      return;
+    }
+
+    const saveMemberBtn = e.target.closest("[data-save-member]");
+    if (saveMemberBtn) {
+      const id = Number(saveMemberBtn.dataset.saveMember);
+      const card = document.querySelector(`[data-member-card="${id}"]`);
+      const member = state.members.find((m) => m.id === id);
+      if (!card || !member) return;
+      const payload = { color: member.color };
+      card.querySelectorAll("[data-member-field]").forEach((input) => {
+        const key = input.dataset.memberField;
+        payload[key] = input.type === "checkbox" ? input.checked : input.value;
+      });
+      api(`api/members/${id}`, {
+        method: "PATCH",
+        body: JSON.stringify(payload),
+      })
+        .then(async () => {
+          await loadBootstrap();
+          renderMembersSettings();
+          showToast("Saved member settings");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const delMemberBtn = e.target.closest("[data-delete-member]");
+    if (delMemberBtn) {
+      const id = Number(delMemberBtn.dataset.deleteMember);
+      api(`api/members/${id}`, { method: "DELETE" })
+        .then(async () => {
+          await loadBootstrap();
+          renderMembersSettings();
+          showToast("Member removed");
+        })
+        .catch((err) => showToast(err.message));
+    }
+  });
+
+  // Capture controls
+  el("parseBtn").addEventListener("click", handleParseText);
+  el("captureInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") handleParseText();
+  });
+  el("micBtn").addEventListener("click", toggleRecording);
+  el("manualOpenBtn").addEventListener("click", () => openConfirmCard({}, "New task"));
+  el("confirmCancelBtn").addEventListener("click", closeConfirmCard);
+  el("confirmEditResetBtn").addEventListener("click", () => openConfirmCard({}, "New task"));
+  el("confirmSaveBtn").addEventListener("click", handleSaveConfirmedTask);
+  el("confirmAllDay").addEventListener("change", (e) => {
+    el("confirmTimeField").hidden = e.target.checked;
+  });
+
+  document.addEventListener("change", (e) => {
+    const toggle = e.target.closest("[data-edit-all-day]");
+    if (toggle) {
+      const taskId = toggle.dataset.editAllDay;
+      const field = el(`editTimeField_${taskId}`);
+      if (field) field.hidden = toggle.checked;
+    }
+  });
+
+  // Tabs
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeTab = btn.dataset.tab;
+      state.openInlinePanel = null;
+      updateTabsUI();
+      renderTimeline();
+    });
+  });
+
+  // Drawers & Modals
+  el("notificationsBtn").addEventListener("click", async () => {
+    el("notifBackdrop").hidden = false;
+    await refreshTasksAndNotifs();
+  });
+  el("closeNotifBtn").addEventListener("click", () => {
+    el("notifBackdrop").hidden = true;
+  });
+  el("notifBackdrop").addEventListener("click", (e) => {
+    if (e.target === el("notifBackdrop")) el("notifBackdrop").hidden = true;
+  });
+
+  el("settingsBtn").addEventListener("click", openSettingsModal);
+  el("closeSettingsBtn").addEventListener("click", () => {
+    el("settingsBackdrop").hidden = true;
+  });
+  el("settingsBackdrop").addEventListener("click", (e) => {
+    if (e.target === el("settingsBackdrop")) el("settingsBackdrop").hidden = true;
+  });
+
+  el("geminiSettingsForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const keyInput = el("geminiKeyInput");
+    const modelInput = el("geminiModelInput");
+    const payload = { gemini_model: modelInput.value.trim() };
+    if (keyInput.value.trim()) {
+      payload.gemini_api_key = keyInput.value.trim();
+    }
+    const saveBtn = el("geminiSaveBtn");
+    saveBtn.disabled = true;
+    try {
+      const res = await api("api/settings/gemini", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      keyInput.value = "";
+      state.geminiConfigured = Boolean(res.gemini_configured);
+      state.geminiModel = res.gemini_model || "";
+      renderGeminiSettings();
+      showToast("Gemini key saved to .env — ready to use!");
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  el("geminiClearBtn").addEventListener("click", async () => {
+    try {
+      const res = await api("api/settings/gemini", {
+        method: "POST",
+        body: JSON.stringify({ clear_key: true }),
+      });
+      el("geminiKeyInput").value = "";
+      state.geminiConfigured = Boolean(res.gemini_configured);
+      state.geminiModel = res.gemini_model || "";
+      renderGeminiSettings();
+      showToast("Gemini key removed");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  el("addMemberForm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const input = el("newMemberName");
+    const name = input.value.trim();
+    if (!name) return;
+    try {
+      await api("api/members", {
+        method: "POST",
+        body: JSON.stringify({ name }),
+      });
+      input.value = "";
+      await loadBootstrap();
+      renderMembersSettings();
+      showToast(`Added ${name}`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+}
+
+initEvents();
+loadBootstrap();

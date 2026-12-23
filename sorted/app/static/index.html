@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#4F46E5">
+  <title>Sorted — Family Handoff</title>
+  <link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 6L9 17l-5-5"/>
+          </svg>
+        </div>
+        <div>
+          <h1 class="brand-title">Sorted</h1>
+          <span class="mode-badge" id="modeBadge" hidden>Dev Preview</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button class="member-pill" id="memberSwitcherBtn" type="button" title="Current parent">
+          <span class="dot" id="currentMemberDot"></span>
+          <span id="currentMemberName">Loading…</span>
+          <svg class="chevron" id="memberChevron" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z" clip-rule="evenodd"/>
+          </svg>
+        </button>
+
+        <button class="icon-btn" id="notificationsBtn" type="button" aria-label="Notifications" title="Notifications">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M18 8A6 6 0 006 8c0 7-3 9-3 9h18s-3-2-3-9"/>
+            <path d="M13.73 21a2 2 0 01-3.46 0"/>
+          </svg>
+          <span class="notif-badge" id="notifBadge" hidden>0</span>
+        </button>
+
+        <button class="icon-btn" id="settingsBtn" type="button" aria-label="Settings" title="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 00.33 1.82l.06.06a2 2 0 010 2.83 2 2 0 01-2.83 0l-.06-.06a1.65 1.65 0 00-1.82-.33 1.65 1.65 0 00-1 1.51V21a2 2 0 01-4 0v-.09a1.65 1.65 0 00-1-1.51 1.65 1.65 0 00-1.82.33l-.06.06a2 2 0 01-2.83-2.83l.06-.06a1.65 1.65 0 00.33-1.82 1.65 1.65 0 00-1.51-1H3a2 2 0 010-4h.09a1.65 1.65 0 001.51-1 1.65 1.65 0 00-.33-1.82l-.06-.06a2 2 0 012.83-2.83l.06.06a1.65 1.65 0 001.82.33H9a1.65 1.65 0 001-1.51V3a2 2 0 014 0v.09a1.65 1.65 0 001 1.51 1.65 1.65 0 001.82-.33l.06-.06a2 2 0 012.83 2.83l-.06.06a1.65 1.65 0 00-.33 1.82V9a1.65 1.65 0 001.51 1H21a2 2 0 010 4h-.09a1.65 1.65 0 00-1.51 1z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Member switcher popover -->
+    <div class="popover" id="memberPopover" hidden></div>
+
+    <!-- Quick Capture -->
+    <section class="capture-card" aria-label="Add or hand off a task">
+      <div class="capture-row">
+        <input
+          type="text"
+          id="captureInput"
+          class="capture-input"
+          placeholder="Say or type it… e.g. Dentist Friday 3:30pm for Sam"
+          autocomplete="off"
+        >
+        <button class="mic-btn" id="micBtn" type="button" aria-label="Record voice note" title="Record voice note">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 1a3 3 0 00-3 3v8a3 3 0 006 0V4a3 3 0 00-3-3z"/>
+            <path d="M19 10v2a7 7 0 01-14 0v-2"/>
+            <line x1="12" y1="19" x2="12" y2="23"/>
+            <line x1="8" y1="23" x2="16" y2="23"/>
+          </svg>
+        </button>
+        <button class="btn btn-primary" id="parseBtn" type="button">Sort</button>
+      </div>
+      <div class="capture-meta">
+        <span id="captureHint" class="capture-hint">Say it, it’s sorted — preview before handing off.</span>
+        <button class="link-btn" id="manualOpenBtn" type="button">+ Manual entry</button>
+      </div>
+
+      <!-- Confirmation / Edit Card -->
+      <div class="confirm-card" id="confirmCard" hidden>
+        <div class="confirm-header">
+          <span class="confirm-label" id="confirmSourceLabel">Check details before saving</span>
+          <button class="link-btn" id="confirmCancelBtn" type="button">Cancel</button>
+        </div>
+        <div class="confirm-warning" id="confirmWarning" hidden></div>
+
+        <label class="field">
+          <span>Task</span>
+          <input type="text" id="confirmTitle" placeholder="What needs sorting?">
+        </label>
+
+        <div class="field">
+          <span>Who’s handling it?</span>
+          <div class="assignee-pills" id="confirmAssignees"></div>
+        </div>
+
+        <div class="field-row">
+          <label class="field">
+            <span>Date</span>
+            <input type="date" id="confirmDate">
+          </label>
+          <label class="field" id="confirmTimeField">
+            <span>Time</span>
+            <input type="time" id="confirmTime">
+          </label>
+        </div>
+
+        <label class="checkbox-row">
+          <input type="checkbox" id="confirmAllDay">
+          <span>All day (no specific time)</span>
+        </label>
+
+        <div class="field-row">
+          <label class="field">
+            <span>Notes (optional)</span>
+            <input type="text" id="confirmNotes" placeholder="Extra context…">
+          </label>
+          <label class="field">
+            <span>Location (optional)</span>
+            <input type="text" id="confirmLocation" placeholder="Where?">
+          </label>
+        </div>
+
+        <div class="confirm-actions">
+          <button class="btn btn-ghost" id="confirmEditResetBtn" type="button">Clear</button>
+          <button class="btn btn-primary" id="confirmSaveBtn" type="button">Hand off</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tabs -->
+    <nav class="tabs" role="tablist" aria-label="Task views">
+      <button class="tab is-active" data-tab="for_me" role="tab" aria-selected="true" type="button">
+        For Me <span class="tab-count" id="countForMe">0</span>
+      </button>
+      <button class="tab" data-tab="sent" role="tab" aria-selected="false" type="button">
+        Sent <span class="tab-count" id="countSent">0</span>
+      </button>
+      <button class="tab" data-tab="everyone" role="tab" aria-selected="false" type="button">
+        Everyone <span class="tab-count" id="countEveryone">0</span>
+      </button>
+      <button class="tab" data-tab="done" role="tab" aria-selected="false" type="button">
+        Done <span class="tab-count" id="countDone">0</span>
+      </button>
+    </nav>
+
+    <!-- Main Timeline -->
+    <main id="timelineContainer" class="timeline" aria-live="polite"></main>
+  </div>
+
+  <!-- Notifications Drawer (Simulated phone notifications in Dev Mode) -->
+  <div class="backdrop" id="notifBackdrop" hidden>
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="notifDrawerTitle">
+      <div class="drawer-header">
+        <div>
+          <h2 id="notifDrawerTitle">Push Notifications</h2>
+          <p class="drawer-sub" id="notifDrawerSub">Tap buttons to test lock-screen handoffs.</p>
+        </div>
+        <button class="icon-btn" id="closeNotifBtn" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+      <div class="drawer-body" id="notifList"></div>
+    </aside>
+  </div>
+
+  <!-- Settings Modal -->
+  <div class="backdrop" id="settingsBackdrop" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="drawer-header">
+        <div>
+          <h2 id="settingsTitle">Household Settings</h2>
+          <p class="drawer-sub">Parents, notifications &amp; reminders</p>
+        </div>
+        <button class="icon-btn" id="closeSettingsBtn" type="button" aria-label="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="drawer-body">
+        <div class="info-banner" id="geminiStatusBanner"></div>
+
+        <form id="geminiSettingsForm" class="member-settings-card" hidden>
+          <div class="field">
+            <span>Gemini API Key (saved locally to .env)</span>
+            <input type="password" id="geminiKeyInput" autocomplete="off" placeholder="Paste free Google AI Studio key…">
+          </div>
+          <div class="field">
+            <span>Model</span>
+            <input type="text" id="geminiModelInput" autocomplete="off" placeholder="gemini-flash-lite-latest">
+          </div>
+          <div class="confirm-actions">
+            <button class="btn btn-danger btn-sm" id="geminiClearBtn" type="button" hidden>Remove key</button>
+            <button class="btn btn-primary btn-sm" id="geminiSaveBtn" type="submit">Save key</button>
+          </div>
+        </form>
+
+        <h3 class="section-heading">Parents / Household Members</h3>
+        <div id="membersSettingsList" class="members-list"></div>
+
+        <form id="addMemberForm" class="add-member-form">
+          <input type="text" id="newMemberName" placeholder="Add another parent or helper…" required>
+          <button class="btn btn-secondary" type="submit">Add</button>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="static/app.js"></script>
+</body>
+</html>
