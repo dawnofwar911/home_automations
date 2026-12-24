@@ -19,6 +19,15 @@ const STATUS_LABELS = {
   done: "Done",
 };
 
+const RECURRENCE_LABELS = {
+  daily: "Daily",
+  weekdays: "Weekdays",
+  weekly: "Weekly",
+  monthly: "Monthly",
+};
+
+const CHECKLIST_ICONS = ["🎒", "🏊", "🧳", "👶", "🚗", "🏠", "🛒", "🎉"];
+
 const state = {
   appMode: "dev",
   currentMember: null,
@@ -26,6 +35,7 @@ const state = {
   ingressMatched: false,
   members: [],
   tasks: [],
+  checklists: [],
   notifications: [],
   discovery: { persons: [], notify_services: [] },
   geminiConfigured: false,
@@ -192,6 +202,7 @@ async function loadBootstrap() {
     state.members = data.members || [];
     state.currentMember = data.current_member;
     state.tasks = data.tasks || [];
+    state.checklists = data.checklists || [];
     state.notifications = data.notifications || [];
     state.geminiConfigured = Boolean(data.gemini_configured);
     state.geminiModel = data.gemini_model || "";
@@ -217,12 +228,14 @@ async function refreshTasksAndNotifs() {
   }
   state.isRefreshing = true;
   try {
-    const [tasksData, notifData] = await Promise.all([
+    const [tasksData, notifData, listsData] = await Promise.all([
       api("api/tasks"),
       api("api/notifications?limit=30"),
+      api("api/checklists"),
     ]);
     state.tasks = tasksData.tasks || [];
     state.notifications = notifData.notifications || [];
+    state.checklists = listsData.checklists || [];
     renderHeader();
     renderTimeline();
     renderNotifications();
@@ -234,9 +247,16 @@ async function refreshTasksAndNotifs() {
 }
 
 function isUserEditing() {
+  const active = document.activeElement;
+  const typingInChecklist = Boolean(
+    active &&
+      (active.id === "newChecklistTitle" ||
+        (active.closest && active.closest(".checklist-add-form")))
+  );
   return Boolean(
     state.openInlinePanel ||
       state.openNotifReschedule ||
+      typingInChecklist ||
       !el("settingsBackdrop").hidden ||
       !el("confirmCard").hidden
   );
@@ -411,6 +431,7 @@ function openConfirmCard(parsed = {}, sourceLabel = "Check details before saving
   const allDay = Boolean(parsed.all_day || (dueAt && !dueAt.includes("T")));
   el("confirmAllDay").checked = allDay;
   el("confirmTimeField").hidden = allDay;
+  el("confirmRecurrence").value = parsed.recurrence || "";
 
   renderAssigneePills();
   el("confirmCard").hidden = false;
@@ -610,6 +631,7 @@ async function handleSaveConfirmedTask() {
         created_by: state.currentMember ? state.currentMember.id : assignedTo,
         due_at: dueAt,
         all_day: allDay,
+        recurrence: el("confirmRecurrence").value || "",
       }),
     });
     el("captureInput").value = "";
@@ -657,11 +679,13 @@ function getFilteredTasks() {
   el("countForMe").textContent = String(forMe.length);
   el("countSent").textContent = String(sent.length);
   el("countEveryone").textContent = String(everyone.length);
+  el("countLists").textContent = String(state.checklists.length);
   el("countDone").textContent = String(done.length);
 
   if (state.activeTab === "for_me") return forMe;
   if (state.activeTab === "sent") return sent;
   if (state.activeTab === "everyone") return everyone;
+  if (state.activeTab === "lists") return [];
   return done;
 }
 
@@ -720,6 +744,10 @@ function renderTaskCard(task) {
       : `<span class="meta-person"><span class="dot" style="background:${escapeHtml(task.created_by_color)}"></span>${escapeHtml(task.created_by_name)} → <span class="dot" style="background:${escapeHtml(task.assigned_to_color)}"></span>${escapeHtml(task.assigned_to_name)}</span>`;
 
   const locationMeta = task.location ? `<span>📍 ${escapeHtml(task.location)}</span>` : "";
+  const repeatMeta =
+    task.recurrence && RECURRENCE_LABELS[task.recurrence]
+      ? `<span class="repeat-chip">🔁 ${escapeHtml(RECURRENCE_LABELS[task.recurrence])}</span>`
+      : "";
   const notesHtml = task.notes ? `<p class="task-notes">${escapeHtml(task.notes)}</p>` : "";
 
   let statusCallout = "";
@@ -805,6 +833,16 @@ function renderTaskCard(task) {
             <label class="field"><span>Notes</span><input type="text" id="editNotes_${task.id}" value="${escapeHtml(task.notes || "")}"></label>
             <label class="field"><span>Location</span><input type="text" id="editLocation_${task.id}" value="${escapeHtml(task.location || "")}"></label>
           </div>
+          <label class="field">
+            <span>Repeat</span>
+            <select id="editRecurrence_${task.id}">
+              <option value="" ${!task.recurrence ? "selected" : ""}>Once (no repeat)</option>
+              <option value="daily" ${task.recurrence === "daily" ? "selected" : ""}>Every day</option>
+              <option value="weekdays" ${task.recurrence === "weekdays" ? "selected" : ""}>Weekdays (Mon–Fri)</option>
+              <option value="weekly" ${task.recurrence === "weekly" ? "selected" : ""}>Every week</option>
+              <option value="monthly" ${task.recurrence === "monthly" ? "selected" : ""}>Every month</option>
+            </select>
+          </label>
           <div class="confirm-actions">
             <button class="btn btn-ghost btn-sm" data-close-panel="1">Cancel</button>
             <button class="btn btn-primary btn-sm" data-submit-edit="${task.id}">Save changes</button>
@@ -845,6 +883,7 @@ function renderTaskCard(task) {
       </div>
       <div class="task-meta">
         <span>🕒 ${escapeHtml(dueText)}</span>
+        ${repeatMeta}
         ${personMeta}
         ${locationMeta}
       </div>
@@ -855,9 +894,73 @@ function renderTaskCard(task) {
     </article>`;
 }
 
+function renderChecklists() {
+  const container = el("timelineContainer");
+  const iconOptions = CHECKLIST_ICONS.map(
+    (ic) => `<option value="${ic}">${ic}</option>`
+  ).join("");
+  const createForm = `
+    <form class="checklist-create-card" id="createChecklistForm">
+      <select class="checklist-icon-select" id="newChecklistIcon" aria-label="List icon">${iconOptions}</select>
+      <input type="text" id="newChecklistTitle" placeholder="New checklist… e.g. Weekend away" required>
+      <button class="btn btn-primary btn-sm" type="submit">Add</button>
+    </form>`;
+
+  if (!state.checklists.length) {
+    container.innerHTML =
+      createForm +
+      `<div class="empty-state"><strong>No checklists yet</strong>Create reusable packing or routine lists you can reset in one tap.</div>`;
+    return;
+  }
+
+  const cards = state.checklists
+    .map((cl) => {
+      const itemsHtml = cl.items.length
+        ? cl.items
+            .map(
+              (item) => `
+              <div class="checklist-item ${item.checked ? "is-checked" : ""}">
+                <label>
+                  <input type="checkbox" data-toggle-cl-item="${item.id}" ${item.checked ? "checked" : ""}>
+                  <span>${escapeHtml(item.label)}</span>
+                </label>
+                <button type="button" class="checklist-item-del" data-delete-cl-item="${item.id}" aria-label="Remove item">×</button>
+              </div>`
+            )
+            .join("")
+        : `<div class="capture-hint" style="padding:4px 2px;">No items yet — add one below.</div>`;
+      return `
+        <article class="checklist-card">
+          <div class="checklist-head">
+            <div class="checklist-title-wrap">
+              <span aria-hidden="true">${escapeHtml(cl.icon || "🎒")}</span>
+              <h3 class="checklist-title">${escapeHtml(cl.title)}</h3>
+              <span class="tab-count">${cl.checked_count}/${cl.total_count}</span>
+            </div>
+            <div class="checklist-head-actions">
+              ${cl.checked_count > 0 ? `<button type="button" class="btn btn-secondary btn-sm" data-reset-cl="${cl.id}">Reset</button>` : ""}
+              <button type="button" class="btn btn-ghost btn-sm" data-delete-cl="${cl.id}">Delete</button>
+            </div>
+          </div>
+          <div class="checklist-items">${itemsHtml}</div>
+          <form class="checklist-add-form" data-add-cl-item-form="${cl.id}">
+            <input type="text" placeholder="Add item…" required>
+            <button type="submit" class="btn btn-secondary btn-sm">Add</button>
+          </form>
+        </article>`;
+    })
+    .join("");
+
+  container.innerHTML = createForm + cards;
+}
+
 function renderTimeline() {
   const container = el("timelineContainer");
   const filtered = getFilteredTasks();
+  if (state.activeTab === "lists") {
+    renderChecklists();
+    return;
+  }
 
   if (filtered.length === 0) {
     const emptyCopy = {
@@ -1140,6 +1243,7 @@ function initEvents() {
         title,
         notes: el(`editNotes_${taskId}`).value.trim(),
         location: el(`editLocation_${taskId}`).value.trim(),
+        recurrence: el(`editRecurrence_${taskId}`).value || "",
       };
       const assigneeEl = el(`editAssignee_${taskId}`);
       if (assigneeEl) {
@@ -1351,6 +1455,83 @@ function initEvents() {
           showToast("Member removed");
         })
         .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const resetClBtn = e.target.closest("[data-reset-cl]");
+    if (resetClBtn) {
+      const cid = Number(resetClBtn.dataset.resetCl);
+      api(`api/checklists/${cid}/reset`, { method: "POST" })
+        .then(async () => {
+          await refreshTasksAndNotifs();
+          showToast("Checklist reset");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const delClBtn = e.target.closest("[data-delete-cl]");
+    if (delClBtn) {
+      const cid = Number(delClBtn.dataset.deleteCl);
+      api(`api/checklists/${cid}`, { method: "DELETE" })
+        .then(async () => {
+          await refreshTasksAndNotifs();
+          showToast("Checklist deleted");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const delClItemBtn = e.target.closest("[data-delete-cl-item]");
+    if (delClItemBtn) {
+      const itemId = Number(delClItemBtn.dataset.deleteClItem);
+      api(`api/checklist-items/${itemId}`, { method: "DELETE" })
+        .then(async () => {
+          await refreshTasksAndNotifs();
+        })
+        .catch((err) => showToast(err.message));
+    }
+  });
+
+  document.addEventListener("submit", async (e) => {
+    const createClForm = e.target.closest("#createChecklistForm");
+    if (createClForm) {
+      e.preventDefault();
+      const titleInput = el("newChecklistTitle");
+      const iconSelect = el("newChecklistIcon");
+      const title = titleInput.value.trim();
+      if (!title) return;
+      try {
+        await api("api/checklists", {
+          method: "POST",
+          body: JSON.stringify({ title, icon: iconSelect.value }),
+        });
+        titleInput.value = "";
+        await refreshTasksAndNotifs();
+        showToast("Checklist created");
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
+    const addItemForm = e.target.closest("[data-add-cl-item-form]");
+    if (addItemForm) {
+      e.preventDefault();
+      const cid = Number(addItemForm.dataset.addClItemForm);
+      const input = addItemForm.querySelector("input");
+      const label = input ? input.value.trim() : "";
+      if (!label) return;
+      try {
+        await api(`api/checklists/${cid}/items`, {
+          method: "POST",
+          body: JSON.stringify({ label }),
+        });
+        if (input) input.value = "";
+        await refreshTasksAndNotifs();
+      } catch (err) {
+        showToast(err.message);
+      }
     }
   });
 
@@ -1380,6 +1561,21 @@ function initEvents() {
       const taskId = toggle.dataset.editAllDay;
       const field = el(`editTimeField_${taskId}`);
       if (field) field.hidden = toggle.checked;
+      return;
+    }
+
+    const clToggle = e.target.closest("[data-toggle-cl-item]");
+    if (clToggle) {
+      const itemId = Number(clToggle.dataset.toggleClItem);
+      const checked = clToggle.checked;
+      api(`api/checklist-items/${itemId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ checked }),
+      })
+        .then(async () => {
+          await refreshTasksAndNotifs();
+        })
+        .catch((err) => showToast(err.message));
     }
   });
 

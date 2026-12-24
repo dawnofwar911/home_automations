@@ -56,10 +56,11 @@ RESPONSE_SCHEMA: dict[str, Any] = {
         "due_date": {"type": "STRING", "nullable": True},
         "due_time": {"type": "STRING", "nullable": True},
         "all_day": {"type": "BOOLEAN"},
+        "recurrence": {"type": "STRING", "enum": ["", "daily", "weekdays", "weekly", "monthly"]},
         "notes": {"type": "STRING"},
         "location": {"type": "STRING"},
     },
-    "required": ["transcript", "title", "all_day", "notes", "location"],
+    "required": ["transcript", "title", "all_day", "recurrence", "notes", "location"],
 }
 
 
@@ -141,6 +142,28 @@ def _fallback_parse(
                 working = re.sub(pat, " ", working, count=1, flags=re.IGNORECASE)
                 break
 
+    # Detect recurrence ("every day", "weekdays", "every week", "every wednesday", "monthly")
+    recurrence = ""
+    if re.search(r"\bevery\s+weekday(?:s)?\b|\bweekdays\b", working, re.IGNORECASE):
+        recurrence = "weekdays"
+        working = re.sub(r"\bevery\s+weekday(?:s)?\b|\bweekdays\b", " ", working, flags=re.IGNORECASE)
+    elif re.search(r"\bevery\s+day\b|\bdaily\b", working, re.IGNORECASE):
+        recurrence = "daily"
+        working = re.sub(r"\bevery\s+day\b|\bdaily\b", " ", working, flags=re.IGNORECASE)
+    elif re.search(r"\bevery\s+month\b|\bmonthly\b", working, re.IGNORECASE):
+        recurrence = "monthly"
+        working = re.sub(r"\bevery\s+month\b|\bmonthly\b", " ", working, flags=re.IGNORECASE)
+    elif re.search(r"\bevery\s+week\b|\bweekly\b", working, re.IGNORECASE):
+        recurrence = "weekly"
+        working = re.sub(r"\bevery\s+week\b|\bweekly\b", " ", working, flags=re.IGNORECASE)
+    else:
+        for word in WEEKDAY_MAP:
+            pat = rf"\bevery\s+{word}\b"
+            if re.search(pat, working, re.IGNORECASE):
+                recurrence = "weekly"
+                working = re.sub(pat, f" {word} ", working, count=1, flags=re.IGNORECASE)
+                break
+
     # 2. Detect relative duration ("in 30 mins", "in 2 hours") or relative date
     due_date: str | None = None
     due_time: str | None = None
@@ -220,6 +243,7 @@ def _fallback_parse(
         "assigned_to_name": assigned_member["name"] if assigned_member else None,
         "due_at": due_at,
         "all_day": all_day,
+        "recurrence": recurrence,
         "notes": "",
         "location": "",
         "parsed_by": "fallback",
@@ -285,6 +309,7 @@ async def parse_capture(
         "- due_date: YYYY-MM-DD resolved relative to Current local date/time, or null if no date.\n"
         "- due_time: 24-hour HH:MM if a specific time is given, else null.\n"
         "- all_day: true if no specific time was given.\n"
+        "- recurrence: '' (one-off), 'daily', 'weekdays', 'weekly', or 'monthly' if repeated.\n"
         "- notes: any extra context (keep concise, empty string if none).\n"
         "- location: place/clinic/shop if mentioned, else empty string.\n"
         "- NEVER invent or guess a task. If the audio is silent/unintelligible or the message contains no actionable task or reminder, return empty strings for transcript and title.\n"
@@ -397,6 +422,9 @@ async def parse_capture(
     title = str(parsed.get("title") or "").strip()
     if not title:
         raise ValueError("Didn't catch a task — try saying or typing it again.")
+    rec = str(parsed.get("recurrence") or "").strip().lower()
+    if rec not in {"", "daily", "weekdays", "weekly", "monthly"}:
+        rec = ""
     return {
         "transcript": str(parsed.get("transcript") or clean_text).strip(),
         "title": title,
@@ -404,6 +432,7 @@ async def parse_capture(
         "assigned_to_name": matched["name"] if matched else None,
         "due_at": due_at,
         "all_day": all_day,
+        "recurrence": rec,
         "notes": str(parsed.get("notes") or "").strip(),
         "location": str(parsed.get("location") or "").strip(),
         "parsed_by": "gemini",

@@ -34,20 +34,35 @@ SUBSCRIBERS_KEY = web.AppKey("sse_subscribers", set)
 
 
 def broadcast_change(app: web.Application, reason: str = "update") -> None:
-    """Push a lightweight refresh event to all connected SSE clients."""
+    """Push a lightweight refresh event to all connected SSE clients and sync HA sensors."""
     subscribers: set[asyncio.Queue[str | None]] = app.get(SUBSCRIBERS_KEY, set())
-    if not subscribers:
-        return
-    payload = json.dumps({"type": "refresh", "reason": reason})
-    for queue in list(subscribers):
-        if queue.full():
+    if subscribers:
+        payload = json.dumps({"type": "refresh", "reason": reason})
+        for queue in list(subscribers):
+            if queue.full():
+                try:
+                    queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
             try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
+                queue.put_nowait(payload)
+            except asyncio.QueueFull:
                 pass
+
+    cfg = app.get(CONFIG_KEY)
+    ha = app.get(HA_KEY)
+    db = app.get(DB_KEY)
+    if (
+        cfg is not None
+        and cfg.is_ha_mode
+        and ha is not None
+        and db is not None
+        and not reason.startswith("checklist_")
+    ):
         try:
-            queue.put_nowait(payload)
-        except asyncio.QueueFull:
+            loop = asyncio.get_running_loop()
+            loop.create_task(ha.sync_ha_sensors(db, _get_now_local(app)))
+        except RuntimeError:
             pass
 
 
@@ -146,6 +161,7 @@ async def handle_bootstrap(request: web.Request) -> web.Response:
             "ingress_matched": ingress_matched,
             "members": members,
             "tasks": tasks,
+            "checklists": db.list_checklists(),
             "notifications": notifications,
             "timezone": app.get(TZ_KEY, ""),
             "gemini_configured": bool(config.gemini_api_key),
@@ -193,6 +209,7 @@ async def handle_create_task(request: web.Request) -> web.Response:
             assigned_to=assigned_to,
             due_at=body.get("due_at"),
             all_day=bool(body.get("all_day", False)),
+            recurrence=str(body.get("recurrence") or ""),
         )
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
@@ -713,6 +730,131 @@ async def handle_dev_notification_action(request: web.Request) -> web.Response:
 
 
 # ------------------------------------------------------------------
+# Checklists Routes
+# ------------------------------------------------------------------
+async def handle_list_checklists(request: web.Request) -> web.Response:
+    return web.json_response({"checklists": request.app[DB_KEY].list_checklists()})
+
+
+async def handle_create_checklist(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    body = await _json_body(request)
+    items = body.get("items")
+    if isinstance(items, str):
+        items = [line.strip() for line in items.splitlines() if line.strip()]
+    elif not isinstance(items, list):
+        items = []
+    try:
+        checklist = db.create_checklist(
+            str(body.get("title") or ""),
+            icon=str(body.get("icon") or "🎒"),
+            items=items,
+        )
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    actor = _resolve_current_member(request, db, db.list_members())
+    activity_logger.info(
+        "[%s] created checklist #%s '%s'",
+        _actor_label(actor, request),
+        checklist["id"],
+        checklist["title"],
+    )
+    broadcast_change(request.app, "checklist_created")
+    return web.json_response({"checklist": checklist}, status=201)
+
+
+async def handle_update_checklist(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    checklist_id = int(request.match_info["id"])
+    body = await _json_body(request)
+    try:
+        checklist = db.update_checklist(
+            checklist_id,
+            title=body["title"] if "title" in body else None,
+            icon=body["icon"] if "icon" in body else None,
+        )
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    if not checklist:
+        return web.json_response({"error": "Checklist not found."}, status=404)
+    broadcast_change(request.app, "checklist_updated")
+    return web.json_response({"checklist": checklist})
+
+
+async def handle_delete_checklist(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    checklist_id = int(request.match_info["id"])
+    if not db.delete_checklist(checklist_id):
+        return web.json_response({"error": "Checklist not found."}, status=404)
+    actor = _resolve_current_member(request, db, db.list_members())
+    activity_logger.info(
+        "[%s] deleted checklist #%s",
+        _actor_label(actor, request),
+        checklist_id,
+    )
+    broadcast_change(request.app, "checklist_deleted")
+    return web.json_response({"deleted": True})
+
+
+async def handle_reset_checklist(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    checklist_id = int(request.match_info["id"])
+    checklist = db.reset_checklist(checklist_id)
+    if not checklist:
+        return web.json_response({"error": "Checklist not found."}, status=404)
+    actor = _resolve_current_member(request, db, db.list_members())
+    activity_logger.info(
+        "[%s] reset checklist #%s '%s'",
+        _actor_label(actor, request),
+        checklist["id"],
+        checklist["title"],
+    )
+    broadcast_change(request.app, "checklist_reset")
+    return web.json_response({"checklist": checklist})
+
+
+async def handle_add_checklist_item(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    checklist_id = int(request.match_info["id"])
+    body = await _json_body(request)
+    try:
+        item = db.add_checklist_item(checklist_id, str(body.get("label") or ""))
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    if not item:
+        return web.json_response({"error": "Checklist not found."}, status=404)
+    broadcast_change(request.app, "checklist_item_added")
+    return web.json_response({"item": item}, status=201)
+
+
+async def handle_update_checklist_item(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    item_id = int(request.match_info["id"])
+    body = await _json_body(request)
+    try:
+        item = db.update_checklist_item(
+            item_id,
+            checked=bool(body["checked"]) if "checked" in body else None,
+            label=str(body["label"]) if "label" in body else None,
+        )
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    if not item:
+        return web.json_response({"error": "Item not found."}, status=404)
+    broadcast_change(request.app, "checklist_item_updated")
+    return web.json_response({"item": item})
+
+
+async def handle_delete_checklist_item(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    item_id = int(request.match_info["id"])
+    if not db.delete_checklist_item(item_id):
+        return web.json_response({"error": "Item not found."}, status=404)
+    broadcast_change(request.app, "checklist_item_deleted")
+    return web.json_response({"deleted": True})
+
+
+# ------------------------------------------------------------------
 # App Factory & Lifecycle
 # ------------------------------------------------------------------
 async def _on_startup(app: web.Application) -> None:
@@ -733,8 +875,11 @@ async def _on_startup(app: web.Application) -> None:
             if ha_tz:
                 app[TZ_KEY] = ha_tz
                 logger.info("Using Home Assistant timezone: %s", ha_tz)
+        db.seed_default_checklists_if_needed()
+        await ha.sync_ha_sensors(db, _get_now_local(app))
     else:
         db.seed_dev_data_if_empty(_get_now_local(app))
+        db.seed_default_checklists_if_needed()
 
     stop_event = asyncio.Event()
     app[STOP_KEY] = stop_event
@@ -825,6 +970,15 @@ def create_app(
     app.router.add_get("/api/notifications", handle_list_notifications)
     app.router.add_post("/api/settings/gemini", handle_update_gemini_settings)
     app.router.add_post("/api/dev/notification-action", handle_dev_notification_action)
+
+    app.router.add_get("/api/checklists", handle_list_checklists)
+    app.router.add_post("/api/checklists", handle_create_checklist)
+    app.router.add_patch("/api/checklists/{id:\\d+}", handle_update_checklist)
+    app.router.add_delete("/api/checklists/{id:\\d+}", handle_delete_checklist)
+    app.router.add_post("/api/checklists/{id:\\d+}/reset", handle_reset_checklist)
+    app.router.add_post("/api/checklists/{id:\\d+}/items", handle_add_checklist_item)
+    app.router.add_patch("/api/checklist-items/{id:\\d+}", handle_update_checklist_item)
+    app.router.add_delete("/api/checklist-items/{id:\\d+}", handle_delete_checklist_item)
 
     if start_background_tasks:
         app.on_startup.append(_on_startup)

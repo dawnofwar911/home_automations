@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#4F46E5">
   <title>Sorted — Family Handoff</title>
-  <link rel="stylesheet" href="static/style.css?v=0.1.7">
+  <link rel="stylesheet" href="static/style.css?v=0.2.0">
 </head>
 <body>
   <div class="app-shell">
@@ -112,6 +112,17 @@
           <span>All day (no specific time)</span>
         </label>
 
+        <label class="field">
+          <span>Repeat</span>
+          <select id="confirmRecurrence">
+            <option value="">Once (no repeat)</option>
+            <option value="daily">Every day</option>
+            <option value="weekdays">Weekdays (Mon–Fri)</option>
+            <option value="weekly">Every week</option>
+            <option value="monthly">Every month</option>
+          </select>
+        </label>
+
         <div class="field-row">
           <label class="field">
             <span>Notes (optional)</span>
@@ -139,7 +150,10 @@
         Sent <span class="tab-count" id="countSent">0</span>
       </button>
       <button class="tab" data-tab="everyone" role="tab" aria-selected="false" type="button">
-        Everyone <span class="tab-count" id="countEveryone">0</span>
+        All <span class="tab-count" id="countEveryone">0</span>
+      </button>
+      <button class="tab" data-tab="lists" role="tab" aria-selected="false" type="button">
+        Lists <span class="tab-count" id="countLists">0</span>
       </button>
       <button class="tab" data-tab="done" role="tab" aria-selected="false" type="button">
         Done <span class="tab-count" id="countDone">0</span>
@@ -215,6 +229,6 @@
   <!-- Toast -->
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="static/app.js?v=0.1.7"></script>
+  <script src="static/app.js?v=0.2.0"></script>
 </body>
 </html>

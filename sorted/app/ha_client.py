@@ -618,6 +618,7 @@ class HAClient:
             assigned_to=assignee["id"],
             due_at=parsed.get("due_at"),
             all_day=bool(parsed.get("all_day", False)),
+            recurrence=str(parsed.get("recurrence") or ""),
         )
 
         if assignee["id"] != creator["id"]:
@@ -647,6 +648,92 @@ class HAClient:
         )
         self._notify_change()
         return task
+
+    async def sync_ha_sensors(self, db: Database, now_local: datetime) -> None:
+        """Publish lightweight Sorted summary sensors to Home Assistant Core for dashboards."""
+        if not self.is_ha_mode or not self._session:
+            return
+
+        today_str = now_local.date().isoformat()
+        now_hhmm = f"{today_str}T{now_local.strftime('%H:%M')}"
+        tasks = db.list_tasks()
+        open_tasks = [t for t in tasks if t["status"] != "done"]
+
+        def _is_due_today_or_overdue(t: dict[str, Any]) -> bool:
+            due = t.get("due_at") or ""
+            return bool(due) and due[:10] <= today_str
+
+        def _is_overdue(t: dict[str, Any]) -> bool:
+            due = t.get("due_at") or ""
+            if not due:
+                return False
+            if due[:10] < today_str:
+                return True
+            return due[:10] == today_str and not t.get("all_day") and "T" in due and due[:16] < now_hhmm
+
+        def _compact(t: dict[str, Any]) -> dict[str, Any]:
+            return {
+                "title": t["title"],
+                "assigned_to": t["assigned_to_name"],
+                "due_at": t.get("due_at"),
+                "status": t["status"],
+                "recurrence": t.get("recurrence") or "",
+            }
+
+        due_today = [t for t in open_tasks if _is_due_today_or_overdue(t)]
+        overdue = [t for t in open_tasks if _is_overdue(t)]
+        pending = [t for t in open_tasks if t["status"] == "pending"]
+
+        payloads: list[tuple[str, dict[str, Any]]] = [
+            (
+                "sensor.sorted_tasks_today",
+                {
+                    "state": len(due_today),
+                    "attributes": {
+                        "friendly_name": "Sorted Tasks Today",
+                        "icon": "mdi:check-decagram-outline",
+                        "unit_of_measurement": "tasks",
+                        "total_open": len(open_tasks),
+                        "overdue_count": len(overdue),
+                        "pending_count": len(pending),
+                        "tasks": [_compact(t) for t in due_today[:15]],
+                    },
+                },
+            )
+        ]
+
+        for member in db.list_members():
+            slug = re.sub(r"[^a-z0-9]+", "_", member["name"].lower()).strip("_") or f"member_{member['id']}"
+            mine = [t for t in open_tasks if t["assigned_to"] == member["id"]]
+            payloads.append(
+                (
+                    f"sensor.sorted_{slug}_tasks",
+                    {
+                        "state": len(mine),
+                        "attributes": {
+                            "friendly_name": f"Sorted {member['name']}",
+                            "icon": "mdi:account-check-outline",
+                            "unit_of_measurement": "tasks",
+                            "pending_count": sum(1 for t in mine if t["status"] == "pending"),
+                            "due_today_count": sum(1 for t in mine if _is_due_today_or_overdue(t)),
+                            "tasks": [_compact(t) for t in mine[:15]],
+                        },
+                    },
+                )
+            )
+
+        for entity_id, body in payloads:
+            try:
+                async with self._session.post(
+                    f"{SUPERVISOR_API_BASE}/states/{entity_id}",
+                    headers=self._headers(),
+                    json=body,
+                    timeout=aiohttp.ClientTimeout(total=10),
+                ) as resp:
+                    if resp.status not in (200, 201):
+                        logger.warning("Failed updating %s: HTTP %s", entity_id, resp.status)
+            except Exception as exc:
+                logger.warning("Could not sync HA sensor %s: %s", entity_id, exc)
 
     async def run_websocket_listener(
         self,

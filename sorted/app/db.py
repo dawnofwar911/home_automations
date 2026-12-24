@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import calendar
 import json
 import re
 import sqlite3
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 VALID_STATUSES = frozenset(
     {"pending", "accepted", "reschedule_requested", "declined", "done"}
 )
+VALID_RECURRENCES = frozenset({"", "daily", "weekdays", "weekly", "monthly"})
 _ACTION_TASK_ID_RE = re.compile(
     r"^SORTED_(?:ACCEPT|DONE|DECLINE|RESCHEDULE|APPROVE_RESCHEDULE)_(\d+)$"
 )
@@ -36,6 +38,43 @@ MEMBER_COLORS = [
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _advance_due_date(due_at: str | None, recurrence: str) -> str | None:
+    """Compute the next occurrence's due_at string preserving time-of-day."""
+    clean_rec = (recurrence or "").strip().lower()
+    if clean_rec not in VALID_RECURRENCES or not clean_rec:
+        return None
+
+    time_part = ""
+    base_date = date.today()
+    if due_at:
+        clean = due_at.strip()
+        if len(clean) >= 10:
+            try:
+                base_date = date.fromisoformat(clean[:10])
+            except ValueError:
+                base_date = date.today()
+        if "T" in clean:
+            time_part = clean.split("T", 1)[1][:5]
+
+    if clean_rec == "daily":
+        next_date = base_date + timedelta(days=1)
+    elif clean_rec == "weekdays":
+        next_date = base_date + timedelta(days=1)
+        while next_date.weekday() >= 5:
+            next_date += timedelta(days=1)
+    elif clean_rec == "weekly":
+        next_date = base_date + timedelta(days=7)
+    else:  # monthly
+        year = base_date.year + (base_date.month // 12)
+        month = (base_date.month % 12) + 1
+        last_day = calendar.monthrange(year, month)[1]
+        next_date = date(year, month, min(base_date.day, last_day))
+
+    if time_part:
+        return f"{next_date.isoformat()}T{time_part}"
+    return next_date.isoformat()
 
 
 class Database:
@@ -78,6 +117,7 @@ class Database:
                 assigned_to INTEGER NOT NULL,
                 due_at TEXT,
                 all_day INTEGER NOT NULL DEFAULT 0,
+                recurrence TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'pending',
                 proposed_due_at TEXT,
                 proposed_by INTEGER,
@@ -105,12 +145,36 @@ class Database:
                 FOREIGN KEY (member_id) REFERENCES members(id) ON DELETE SET NULL
             );
 
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS checklists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL,
+                icon TEXT NOT NULL DEFAULT '🎒',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS checklist_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                checklist_id INTEGER NOT NULL,
+                label TEXT NOT NULL,
+                checked INTEGER NOT NULL DEFAULT 0,
+                position INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (checklist_id) REFERENCES checklists(id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tasks_assigned ON tasks(assigned_to, status);
             CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
             CREATE INDEX IF NOT EXISTS idx_notifications_created ON notification_log(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_checklist_items_list ON checklist_items(checklist_id, position, id);
             """
         )
-        # Migrate existing DBs missing proposed_by column
+        # Migrate existing DBs missing proposed_by / recurrence columns
         task_cols = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(tasks)").fetchall()
@@ -118,6 +182,10 @@ class Database:
         if "proposed_by" not in task_cols:
             self._conn.execute(
                 "ALTER TABLE tasks ADD COLUMN proposed_by INTEGER REFERENCES members(id) ON DELETE SET NULL"
+            )
+        if "recurrence" not in task_cols:
+            self._conn.execute(
+                "ALTER TABLE tasks ADD COLUMN recurrence TEXT NOT NULL DEFAULT ''"
             )
         # Migrate existing DBs missing notification_log.task_id column
         notif_cols = {
@@ -296,6 +364,7 @@ class Database:
             "assigned_to_color": row["assigned_to_color"],
             "due_at": row["due_at"],
             "all_day": bool(row["all_day"]),
+            "recurrence": row["recurrence"] or "",
             "status": row["status"],
             "proposed_due_at": row["proposed_due_at"],
             "proposed_by": int(row["proposed_by"]) if row["proposed_by"] is not None else None,
@@ -353,6 +422,7 @@ class Database:
         location: str = "",
         due_at: str | None = None,
         all_day: bool = False,
+        recurrence: str = "",
         status: str | None = None,
         status_note: str = "",
         completed_at: str | None = None,
@@ -363,6 +433,9 @@ class Database:
         clean_due = due_at.strip() if due_at and due_at.strip() else None
         if clean_due and len(clean_due) == 10:
             all_day = True
+        clean_recurrence = (recurrence or "").strip().lower()
+        if clean_recurrence not in VALID_RECURRENCES:
+            raise ValueError(f"Invalid recurrence: {recurrence}")
 
         if status is None:
             status = "accepted" if created_by == assigned_to else "pending"
@@ -377,8 +450,8 @@ class Database:
             """
             INSERT INTO tasks (
                 title, notes, location, created_by, assigned_to, due_at, all_day,
-                status, status_note, completed_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                recurrence, status, status_note, completed_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 clean_title,
@@ -388,6 +461,7 @@ class Database:
                 int(assigned_to),
                 clean_due,
                 1 if all_day else 0,
+                clean_recurrence,
                 status,
                 status_note.strip(),
                 completed_at,
@@ -457,6 +531,15 @@ class Database:
                 changed_fields.append("time")
             updates.append("all_day = ?")
             params.append(1 if new_all_day else 0)
+
+        if "recurrence" in fields:
+            new_rec = str(fields["recurrence"] or "").strip().lower()
+            if new_rec not in VALID_RECURRENCES:
+                raise ValueError(f"Invalid recurrence: {new_rec}")
+            if new_rec != existing["recurrence"]:
+                changed_fields.append("repeat")
+            updates.append("recurrence = ?")
+            params.append(new_rec)
 
         if "assigned_to" in fields and fields["assigned_to"] is not None:
             new_assignee = int(fields["assigned_to"])
@@ -539,6 +622,7 @@ class Database:
                 (clean_note, clean_note, now, task_id),
             )
         elif action == "done":
+            was_already_done = existing["status"] == "done"
             self._conn.execute(
                 """
                 UPDATE tasks
@@ -549,6 +633,28 @@ class Database:
                 """,
                 (clean_note, clean_note, now, now, task_id),
             )
+            if not was_already_done and existing.get("recurrence"):
+                next_due = _advance_due_date(existing.get("due_at"), existing["recurrence"])
+                self._conn.execute(
+                    """
+                    INSERT INTO tasks (
+                        title, notes, location, created_by, assigned_to, due_at, all_day,
+                        recurrence, status, status_note, completed_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'accepted', '', NULL, ?, ?)
+                    """,
+                    (
+                        existing["title"],
+                        existing["notes"],
+                        existing["location"],
+                        existing["created_by"],
+                        existing["assigned_to"],
+                        next_due,
+                        1 if existing["all_day"] else 0,
+                        existing["recurrence"],
+                        now,
+                        now,
+                    ),
+                )
         elif action == "reopen":
             self._conn.execute(
                 """
@@ -842,6 +948,249 @@ class Database:
         )
         self._conn.commit()
         return cur.rowcount
+
+    # ------------------------------------------------------------------
+    # Checklists
+    # ------------------------------------------------------------------
+    def _row_to_checklist_item(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "checklist_id": int(row["checklist_id"]),
+            "label": row["label"],
+            "checked": bool(row["checked"]),
+            "position": int(row["position"]),
+            "created_at": row["created_at"],
+        }
+
+    def list_checklists(self) -> list[dict[str, Any]]:
+        list_rows = self._conn.execute(
+            "SELECT * FROM checklists ORDER BY id ASC"
+        ).fetchall()
+        item_rows = self._conn.execute(
+            "SELECT * FROM checklist_items ORDER BY checklist_id ASC, position ASC, id ASC"
+        ).fetchall()
+        items_by_list: dict[int, list[dict[str, Any]]] = {}
+        for r in item_rows:
+            cid = int(r["checklist_id"])
+            items_by_list.setdefault(cid, []).append(self._row_to_checklist_item(r))
+
+        result: list[dict[str, Any]] = []
+        for lr in list_rows:
+            cid = int(lr["id"])
+            items = items_by_list.get(cid, [])
+            result.append(
+                {
+                    "id": cid,
+                    "title": lr["title"],
+                    "icon": lr["icon"],
+                    "items": items,
+                    "checked_count": sum(1 for i in items if i["checked"]),
+                    "total_count": len(items),
+                    "created_at": lr["created_at"],
+                    "updated_at": lr["updated_at"],
+                }
+            )
+        return result
+
+    def get_checklist(self, checklist_id: int) -> dict[str, Any] | None:
+        return next((c for c in self.list_checklists() if c["id"] == checklist_id), None)
+
+    def create_checklist(
+        self,
+        title: str,
+        *,
+        icon: str = "🎒",
+        items: list[str] | None = None,
+    ) -> dict[str, Any]:
+        clean_title = title.strip()
+        if not clean_title:
+            raise ValueError("Checklist title cannot be empty.")
+        clean_icon = (icon or "🎒").strip()[:8] or "🎒"
+        now = utc_now_iso()
+        cur = self._conn.execute(
+            "INSERT INTO checklists (title, icon, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            (clean_title, clean_icon, now, now),
+        )
+        cid = int(cur.lastrowid)
+        for pos, raw_label in enumerate(items or []):
+            label = str(raw_label).strip()
+            if label:
+                self._conn.execute(
+                    """
+                    INSERT INTO checklist_items (checklist_id, label, checked, position, created_at)
+                    VALUES (?, ?, 0, ?, ?)
+                    """,
+                    (cid, label, pos, now),
+                )
+        self._conn.commit()
+        created = self.get_checklist(cid)
+        assert created is not None
+        return created
+
+    def update_checklist(
+        self,
+        checklist_id: int,
+        *,
+        title: str | None = None,
+        icon: str | None = None,
+    ) -> dict[str, Any] | None:
+        existing = self.get_checklist(checklist_id)
+        if not existing:
+            return None
+        updates: list[str] = []
+        params: list[Any] = []
+        if title is not None:
+            clean_title = title.strip()
+            if not clean_title:
+                raise ValueError("Checklist title cannot be empty.")
+            updates.append("title = ?")
+            params.append(clean_title)
+        if icon is not None:
+            clean_icon = icon.strip()[:8] or "🎒"
+            updates.append("icon = ?")
+            params.append(clean_icon)
+        if not updates:
+            return existing
+        updates.append("updated_at = ?")
+        params.append(utc_now_iso())
+        params.append(checklist_id)
+        self._conn.execute(
+            f"UPDATE checklists SET {', '.join(updates)} WHERE id = ?",
+            params,
+        )
+        self._conn.commit()
+        return self.get_checklist(checklist_id)
+
+    def delete_checklist(self, checklist_id: int) -> bool:
+        cur = self._conn.execute("DELETE FROM checklists WHERE id = ?", (checklist_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def add_checklist_item(self, checklist_id: int, label: str) -> dict[str, Any] | None:
+        if not self.get_checklist(checklist_id):
+            return None
+        clean_label = label.strip()
+        if not clean_label:
+            raise ValueError("Item cannot be empty.")
+        pos_row = self._conn.execute(
+            "SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM checklist_items WHERE checklist_id = ?",
+            (checklist_id,),
+        ).fetchone()
+        next_pos = int(pos_row["next_pos"]) if pos_row else 0
+        now = utc_now_iso()
+        cur = self._conn.execute(
+            """
+            INSERT INTO checklist_items (checklist_id, label, checked, position, created_at)
+            VALUES (?, ?, 0, ?, ?)
+            """,
+            (checklist_id, clean_label, next_pos, now),
+        )
+        self._conn.execute(
+            "UPDATE checklists SET updated_at = ? WHERE id = ?",
+            (now, checklist_id),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT * FROM checklist_items WHERE id = ?", (int(cur.lastrowid),)
+        ).fetchone()
+        assert row is not None
+        return self._row_to_checklist_item(row)
+
+    def update_checklist_item(
+        self,
+        item_id: int,
+        *,
+        checked: bool | None = None,
+        label: str | None = None,
+    ) -> dict[str, Any] | None:
+        existing = self._conn.execute(
+            "SELECT * FROM checklist_items WHERE id = ?", (item_id,)
+        ).fetchone()
+        if not existing:
+            return None
+        updates: list[str] = []
+        params: list[Any] = []
+        if checked is not None:
+            updates.append("checked = ?")
+            params.append(1 if checked else 0)
+        if label is not None:
+            clean_label = label.strip()
+            if not clean_label:
+                raise ValueError("Item cannot be empty.")
+            updates.append("label = ?")
+            params.append(clean_label)
+        if not updates:
+            return self._row_to_checklist_item(existing)
+        params.append(item_id)
+        self._conn.execute(
+            f"UPDATE checklist_items SET {', '.join(updates)} WHERE id = ?",
+            params,
+        )
+        self._conn.execute(
+            "UPDATE checklists SET updated_at = ? WHERE id = ?",
+            (utc_now_iso(), int(existing["checklist_id"])),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            "SELECT * FROM checklist_items WHERE id = ?", (item_id,)
+        ).fetchone()
+        assert row is not None
+        return self._row_to_checklist_item(row)
+
+    def delete_checklist_item(self, item_id: int) -> bool:
+        cur = self._conn.execute("DELETE FROM checklist_items WHERE id = ?", (item_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def reset_checklist(self, checklist_id: int) -> dict[str, Any] | None:
+        if not self.get_checklist(checklist_id):
+            return None
+        self._conn.execute(
+            "UPDATE checklist_items SET checked = 0 WHERE checklist_id = ?",
+            (checklist_id,),
+        )
+        self._conn.execute(
+            "UPDATE checklists SET updated_at = ? WHERE id = ?",
+            (utc_now_iso(), checklist_id),
+        )
+        self._conn.commit()
+        return self.get_checklist(checklist_id)
+
+    def seed_default_checklists_if_needed(self) -> bool:
+        row = self._conn.execute(
+            "SELECT value FROM meta WHERE key = 'checklists_seeded'"
+        ).fetchone()
+        if row:
+            return False
+        self._conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('checklists_seeded', '1')"
+        )
+        if not self.list_checklists():
+            self.create_checklist(
+                "Nursery / Outing Bag",
+                icon="🎒",
+                items=[
+                    "Nappies & wipes",
+                    "Spare clothes",
+                    "Water bottle / cup",
+                    "Snacks",
+                    "Comforter",
+                ],
+            )
+            self.create_checklist(
+                "Swimming Bag",
+                icon="🏊",
+                items=[
+                    "Swimsuit & swim nappy",
+                    "Towels",
+                    "Goggles",
+                    "Dry clothes & socks",
+                    "Hairbrush",
+                ],
+            )
+        else:
+            self._conn.commit()
+        return True
 
     # ------------------------------------------------------------------
     # Dev seed data

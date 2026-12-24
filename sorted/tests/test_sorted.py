@@ -1002,6 +1002,142 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
                 session=fake_session,  # type: ignore[arg-type]
             )
 
+    async def test_recurring_task_spawns_next_occurrence_and_parses_repeat(self) -> None:
+        alex, sam = self._seed_two_parents()
+
+        # Fallback parser detects weekly repeat
+        parsed = await (
+            await self.client.post(
+                "/api/parse",
+                headers={"X-Remote-User-Name": "alex"},
+                json={"text": "Put recycling out every Wednesday at 8pm for Sam"},
+            )
+        ).json()
+        self.assertEqual(parsed["recurrence"], "weekly")
+        self.assertEqual(parsed["assigned_to_id"], sam["id"])
+        self.assertTrue(parsed["due_at"].endswith("T20:00"))
+
+        # Create a monthly task on Jan 31 -> completing it clamps next occurrence to Feb 28
+        create_resp = await self.client.post(
+            "/api/tasks",
+            headers={"X-Remote-User-Name": "alex"},
+            json={
+                "title": "Pay nursery invoice",
+                "assigned_to": sam["id"],
+                "due_at": "2027-01-31T09:00",
+                "all_day": False,
+                "recurrence": "monthly",
+            },
+        )
+        self.assertEqual(create_resp.status, 201)
+        task_id = (await create_resp.json())["task"]["id"]
+
+        done_resp = await self.client.post(
+            f"/api/tasks/{task_id}/action",
+            headers={"X-Remote-User-Name": "sam"},
+            json={"action": "done"},
+        )
+        self.assertEqual(done_resp.status, 200)
+
+        all_tasks = (await (await self.client.get("/api/tasks")).json())["tasks"]
+        next_task = next(t for t in all_tasks if t["id"] != task_id)
+        self.assertEqual(next_task["title"], "Pay nursery invoice")
+        self.assertEqual(next_task["status"], "accepted")
+        self.assertEqual(next_task["recurrence"], "monthly")
+        self.assertEqual(next_task["due_at"], "2027-02-28T09:00")
+        self.assertNotEqual(alex["id"], sam["id"])
+
+    async def test_checklists_crud_toggle_reset_and_one_time_seed(self) -> None:
+        db = Database(self.db_path)
+        try:
+            self.assertTrue(db.seed_default_checklists_if_needed())
+            self.assertFalse(db.seed_default_checklists_if_needed())
+            seeded = db.list_checklists()
+            self.assertEqual(len(seeded), 2)
+        finally:
+            db.close()
+
+        # Create checklist
+        create_resp = await self.client.post(
+            "/api/checklists",
+            json={"title": "Weekend away", "icon": "🧳", "items": ["Passports", "Chargers"]},
+        )
+        self.assertEqual(create_resp.status, 201)
+        cl = (await create_resp.json())["checklist"]
+        cid = cl["id"]
+        self.assertEqual(cl["total_count"], 2)
+        self.assertEqual(cl["checked_count"], 0)
+
+        # Add item & check one off
+        add_resp = await self.client.post(f"/api/checklists/{cid}/items", json={"label": "Pyjamas"})
+        self.assertEqual(add_resp.status, 201)
+        item_id = (await add_resp.json())["item"]["id"]
+        patch_resp = await self.client.patch(f"/api/checklist-items/{item_id}", json={"checked": True})
+        self.assertEqual(patch_resp.status, 200)
+        self.assertTrue((await patch_resp.json())["item"]["checked"])
+
+        # Reset unchecks all items
+        reset_resp = await self.client.post(f"/api/checklists/{cid}/reset")
+        self.assertEqual(reset_resp.status, 200)
+        self.assertEqual((await reset_resp.json())["checklist"]["checked_count"], 0)
+
+        # Delete item & checklist
+        self.assertEqual((await self.client.delete(f"/api/checklist-items/{item_id}")).status, 200)
+        self.assertEqual((await self.client.delete(f"/api/checklists/{cid}")).status, 200)
+
+    async def test_ha_sensor_sync_publishes_dashboard_entities(self) -> None:
+        class _MockResp:
+            status = 200
+
+            async def __aenter__(self) -> _MockResp:
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+        class _MockSession:
+            def __init__(self) -> None:
+                self.posts: list[tuple[str, dict]] = []
+
+            def post(self, url: str, headers: dict, json: dict, timeout: object = None) -> _MockResp:
+                self.posts.append((url, json))
+                return _MockResp()
+
+        db = Database(self.db_path)
+        try:
+            alex = db.create_member("Alex Daniels")
+            sam = db.create_member("Emma")
+            db.create_task(
+                title="Bins out",
+                created_by=alex["id"],
+                assigned_to=sam["id"],
+                due_at="2026-12-24T20:00",
+                all_day=False,
+                recurrence="weekly",
+            )
+            db.create_task(
+                title="Book MOT",
+                created_by=sam["id"],
+                assigned_to=alex["id"],
+                due_at="2026-12-28",
+                all_day=True,
+            )
+            mock_session = _MockSession()
+            ha = HAClient(AppConfig(supervisor_token="fake-token"), session=mock_session)  # type: ignore[arg-type]
+            await ha.sync_ha_sensors(db, datetime(2026, 12, 24, 9, 0, tzinfo=ZoneInfo("Europe/London")))
+        finally:
+            db.close()
+
+        by_url = {url: body for url, body in mock_session.posts}
+        today_sensor = next(v for k, v in by_url.items() if k.endswith("/states/sensor.sorted_tasks_today"))
+        self.assertEqual(today_sensor["state"], 1)
+        self.assertEqual(today_sensor["attributes"]["total_open"], 2)
+        self.assertEqual(today_sensor["attributes"]["tasks"][0]["title"], "Bins out")
+        emma_sensor = next(v for k, v in by_url.items() if k.endswith("/states/sensor.sorted_emma_tasks"))
+        self.assertEqual(emma_sensor["state"], 1)
+        alex_sensor = next(v for k, v in by_url.items() if k.endswith("/states/sensor.sorted_alex_daniels_tasks"))
+        self.assertEqual(alex_sensor["state"], 1)
+
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
