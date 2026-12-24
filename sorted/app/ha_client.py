@@ -669,46 +669,62 @@ class HAClient:
         else:
             parsed = _fallback_parse(text, members, ref_now, current_member=creator)
 
-        assigned_to_id = int(parsed.get("assigned_to_id") or creator["id"])
-        assignee = db.get_member(assigned_to_id) or creator
-        task = db.create_task(
-            title=str(parsed.get("title") or text),
-            notes=str(parsed.get("notes") or ""),
-            location=str(parsed.get("location") or ""),
-            created_by=creator["id"],
-            assigned_to=assignee["id"],
-            due_at=parsed.get("due_at"),
-            all_day=bool(parsed.get("all_day", False)),
-            recurrence=str(parsed.get("recurrence") or ""),
-        )
+        raw_items = parsed.get("items")
+        items_list = raw_items if isinstance(raw_items, list) and raw_items else [parsed]
+        task_items = [it for it in items_list if str(it.get("entry_type") or "task") == "task"]
+        if not task_items:
+            task_items = [items_list[0]]
 
-        if assignee["id"] != creator["id"]:
-            await self.send_task_handoff(db, task, assignee, creator)
-            confirm_msg = f"Handed off '{task['title']}' to {assignee['name']}"
+        created_tasks: list[dict[str, Any]] = []
+        for item in task_items:
+            assigned_to_id = int(item.get("assigned_to_id") or creator["id"])
+            assignee = db.get_member(assigned_to_id) or creator
+            task = db.create_task(
+                title=str(item.get("title") or text),
+                notes=str(item.get("notes") or ""),
+                location=str(item.get("location") or ""),
+                created_by=creator["id"],
+                assigned_to=assignee["id"],
+                due_at=item.get("due_at"),
+                all_day=bool(item.get("all_day", False)),
+                recurrence=str(item.get("recurrence") or ""),
+            )
+            created_tasks.append(task)
+            if assignee["id"] != creator["id"]:
+                await self.send_task_handoff(db, task, assignee, creator)
+            logger.info(
+                "[HA Assist] %s said '%s' -> task #%s '%s' -> %s",
+                creator["name"],
+                text,
+                task["id"],
+                task["title"],
+                assignee["name"],
+            )
+
+        first_task = created_tasks[0]
+        if len(created_tasks) == 1:
+            if first_task["assigned_to"] != creator["id"]:
+                confirm_msg = f"Handed off '{first_task['title']}' to {first_task['assigned_to_name']}"
+            else:
+                confirm_msg = f"Added to For Me: {first_task['title']}"
         else:
-            confirm_msg = f"Added to For Me: {task['title']}"
-
-        logger.info(
-            "[HA Assist] %s said '%s' -> task #%s '%s' -> %s",
-            creator["name"],
-            text,
-            task["id"],
-            task["title"],
-            assignee["name"],
-        )
+            titles = ", ".join(t["title"] for t in created_tasks[:3])
+            if len(created_tasks) > 3:
+                titles += f" (+{len(created_tasks) - 3} more)"
+            confirm_msg = f"Added {len(created_tasks)} tasks to Sorted: {titles}"
 
         await self._send_raw_notification(
             db=db,
             member=creator,
-            task_id=task["id"],
+            task_id=first_task["id"],
             kind="status_update",
             title="Sorted via Assist",
             message=confirm_msg,
             actions=[],
-            tag=f"sorted-assist-{task['id']}",
+            tag=f"sorted-assist-{first_task['id']}",
         )
         self._notify_change()
-        return task
+        return first_task
 
     async def sync_ha_sensors(self, db: Database, now_local: datetime) -> None:
         """Publish lightweight Sorted summary sensors to Home Assistant Core for dashboards."""

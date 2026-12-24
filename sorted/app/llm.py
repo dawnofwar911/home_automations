@@ -47,11 +47,10 @@ TIME_RE = re.compile(
     re.IGNORECASE,
 )
 
-RESPONSE_SCHEMA: dict[str, Any] = {
+ITEM_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
     "properties": {
         "entry_type": {"type": "STRING", "enum": ["task", "med", "temp"]},
-        "transcript": {"type": "STRING"},
         "title": {"type": "STRING"},
         "assigned_to_name": {"type": "STRING", "nullable": True},
         "kid_name": {"type": "STRING", "nullable": True},
@@ -66,7 +65,19 @@ RESPONSE_SCHEMA: dict[str, Any] = {
         "notes": {"type": "STRING"},
         "location": {"type": "STRING"},
     },
-    "required": ["transcript", "title", "all_day", "recurrence", "notes", "location"],
+    "required": ["entry_type", "title", "all_day", "recurrence", "notes", "location"],
+}
+
+RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "transcript": {"type": "STRING"},
+        "items": {
+            "type": "ARRAY",
+            "items": ITEM_SCHEMA,
+        },
+    },
+    "required": ["transcript", "items"],
 }
 
 
@@ -147,14 +158,75 @@ def _find_kid_in_text(text: str, kids: list[dict[str, Any]] | None) -> dict[str,
     return None
 
 
-def _fallback_parse(
+def _has_member_cue(text: str, members: list[dict[str, Any]]) -> bool:
+    for member in members:
+        first = re.escape(member["name"].split()[0])
+        if re.search(
+            rf"\b(?:for|to|ask|assign(?:ed)?\s+to)\s+{first}\b|^{first}\b",
+            text.strip(),
+            re.IGNORECASE,
+        ):
+            return True
+    return bool(re.search(r"\b(?:remind\s+me|for\s+me|i\s+need\s+to|i\s+should|i\s+must)\b", text, re.IGNORECASE))
+
+
+def _has_datetime_cue(text: str) -> bool:
+    if re.search(
+        r"\b(?:today|tonight|tomorrow|\d{4}-\d{2}-\d{2}|in\s+\d+\s*(?:min|hr|hour))",
+        text,
+        re.IGNORECASE,
+    ):
+        return True
+    if any(re.search(rf"\b{w}\b", text, re.IGNORECASE) for w in WEEKDAY_MAP):
+        return True
+    t, _ = _extract_time(text)
+    return t is not None
+
+
+def _is_med_or_temp_clause(text: str) -> bool:
+    if re.search(r"\b(?:temp(?:erature)?|fever)\b", text, re.IGNORECASE) and re.search(
+        r"\b(3[4-9](?:\.\d)?|4[0-2](?:\.\d)?)\b", text
+    ):
+        return True
+    return bool(
+        re.search(r"\b(?:gave|given|had|took|dosed)\b", text, re.IGNORECASE)
+        and re.search(r"\b(calpol|paracetamol|nurofen|ibuprofen)\b", text, re.IGNORECASE)
+    )
+
+
+def _split_fallback_clauses(raw: str, members: list[dict[str, Any]]) -> list[str]:
+    """Split a multi-task utterance only when clauses look like independent items."""
+    hard_parts = [p.strip() for p in re.split(r"[;\n]+", raw) if p.strip()]
+    clauses: list[str] = []
+    for part in hard_parts:
+        pieces = [p.strip(" ,") for p in re.split(r",?\s+\band\b\s+", part, flags=re.IGNORECASE) if p.strip(" ,")]
+        if len(pieces) <= 1:
+            clauses.append(part)
+            continue
+        merged: list[str] = [pieces[0]]
+        for nxt in pieces[1:]:
+            prev = merged[-1]
+            separate = (
+                (_has_member_cue(nxt, members) and (_has_member_cue(prev, members) or _has_datetime_cue(prev)))
+                or (_has_datetime_cue(prev) and _has_datetime_cue(nxt))
+                or _is_med_or_temp_clause(prev)
+                or _is_med_or_temp_clause(nxt)
+            )
+            if separate:
+                merged.append(nxt)
+            else:
+                merged[-1] = f"{prev} and {nxt}"
+        clauses.extend(merged)
+    return [c for c in clauses if c]
+
+
+def _fallback_parse_single(
     text: str,
     members: list[dict[str, Any]],
     now_local: datetime,
     *,
     current_member: dict[str, Any] | None = None,
     kids: list[dict[str, Any]] | None = None,
-    warning: str = "",
 ) -> dict[str, Any]:
     raw = (text or "").strip()
     working = raw
@@ -171,7 +243,7 @@ def _fallback_parse(
             due_time,
             all_day=(due_time is None),
         )
-        res: dict[str, Any] = {
+        return {
             "entry_type": "temp",
             "transcript": raw,
             "title": f"{matched_kid['name'] + ' ' if matched_kid else ''}temp {temp_c:.1f}°C",
@@ -190,9 +262,6 @@ def _fallback_parse(
             "location": "",
             "parsed_by": "fallback",
         }
-        if warning:
-            res["warning"] = warning
-        return res
 
     # 0b. Detect given medicine ("Gave Leo 5ml Calpol at 9:15" — NOT "Buy Calpol")
     gave_match = re.search(r"\b(?:gave|given|had|took|dosed)\b", raw, re.IGNORECASE)
@@ -214,7 +283,7 @@ def _fallback_parse(
             due_time,
             all_day=(due_time is None),
         )
-        res = {
+        return {
             "entry_type": "med",
             "transcript": raw,
             "title": f"{matched_kid['name'] + ': ' if matched_kid else ''}{med_name}{(' ' + dose_str) if dose_str else ''}",
@@ -233,9 +302,6 @@ def _fallback_parse(
             "location": "",
             "parsed_by": "fallback",
         }
-        if warning:
-            res["warning"] = warning
-        return res
 
     assigned_member: dict[str, Any] | None = None
 
@@ -343,7 +409,7 @@ def _fallback_parse(
         title = raw[0].upper() + raw[1:]
 
     due_at, all_day = _combine_due(due_date, due_time, all_day=(due_time is None))
-    result: dict[str, Any] = {
+    return {
         "entry_type": "task",
         "transcript": raw,
         "title": title,
@@ -360,6 +426,35 @@ def _fallback_parse(
         "recurrence": recurrence,
         "notes": "",
         "location": "",
+        "parsed_by": "fallback",
+    }
+
+
+def _fallback_parse(
+    text: str,
+    members: list[dict[str, Any]],
+    now_local: datetime,
+    *,
+    current_member: dict[str, Any] | None = None,
+    kids: list[dict[str, Any]] | None = None,
+    warning: str = "",
+) -> dict[str, Any]:
+    raw = (text or "").strip()
+    clauses = _split_fallback_clauses(raw, members) or [raw]
+    items = [
+        _fallback_parse_single(
+            clause,
+            members,
+            now_local,
+            current_member=current_member,
+            kids=kids,
+        )
+        for clause in clauses[:10]
+    ]
+    result: dict[str, Any] = {
+        **items[0],
+        "transcript": raw,
+        "items": items,
         "parsed_by": "fallback",
     }
     if warning:
@@ -415,14 +510,15 @@ async def parse_capture(
     )
     children_line = f"Children: {', '.join(kid_names)}.\n" if kid_names else ""
     prompt = (
-        "You extract a single household entry (task, medicine dose given to a child, or child temperature reading) from a parent's voice note or text message.\n"
+        "You extract one or more household entries (task, medicine dose given to a child, or child temperature reading) from a parent's voice note or text message into the `items` array.\n"
         f"Current local date/time: {now_local.strftime('%A, %Y-%m-%d %H:%M')}.\n"
         f"Household members: {', '.join(member_names) if member_names else 'none'}.\n"
         f"{children_line}"
         f"{speaker_hint}"
         "Rules:\n"
-        "- entry_type: 'med' ONLY when a parent says a child WAS GIVEN / took / had a medicine (e.g. 'Gave Leo 5ml Calpol at 9:15'). NEVER use 'med' for buying/picking up medicine (e.g. 'Buy Calpol from Boots' -> 'task'). Use 'temp' when logging a body temperature reading (e.g. 'Leo temp 38.4'). Otherwise 'task'.\n"
         "- transcript: verbatim text of what was said/typed.\n"
+        "- items: split MULTIPLE distinct tasks/reminders (e.g. different people, different times, or separate actions like 'Alex put bins out at 8pm and Emma book dentist tomorrow at 2pm') into separate objects in `items`. Do NOT split a single combined errand like 'Buy milk and nappies'.\n"
+        "- entry_type: 'med' ONLY when a parent says a child WAS GIVEN / took / had a medicine (e.g. 'Gave Leo 5ml Calpol at 9:15'). NEVER use 'med' for buying/picking up medicine (e.g. 'Buy Calpol from Boots' -> 'task'). Use 'temp' when logging a body temperature reading (e.g. 'Leo temp 38.4'). Otherwise 'task'.\n"
         "- title: short, clear action title (no assignee name or date fluff unless part of the task).\n"
         "- assigned_to_name: exact name from Household members if mentioned (e.g. 'for Sam', 'it's for Alex'), else null.\n"
         "- kid_name: exact name from Children (or child's first name mentioned) for 'med'/'temp', else null.\n"
@@ -437,7 +533,7 @@ async def parse_capture(
         "- recurrence: 'none' (one-off), 'daily', 'weekdays', 'weekly', or 'monthly' if repeated.\n"
         "- notes: any extra context (keep concise, empty string if none).\n"
         "- location: place/clinic/shop if mentioned, else empty string.\n"
-        "- NEVER invent or guess an entry. If the audio is silent/unintelligible or the message contains no actionable task, medicine dose, or temperature, return empty strings for transcript and title.\n"
+        "- NEVER invent or guess an entry. If the audio is silent/unintelligible or the message contains no actionable task, medicine dose, or temperature, return transcript='' and items=[].\n"
     )
     if clean_text:
         prompt += f"\nMessage: {clean_text}"
@@ -540,64 +636,91 @@ async def parse_capture(
             )
         raise RuntimeError("Could not parse Gemini response.")
 
-    entry_type = str(parsed.get("entry_type") or "task").strip().lower()
-    if entry_type not in {"task", "med", "temp"}:
-        entry_type = "task"
-    matched = _match_member(parsed.get("assigned_to_name"), members)
-    matched_kid = _match_kid(parsed.get("kid_name"), kids)
-    due_at, all_day = _combine_due(
-        parsed.get("due_date"),
-        parsed.get("due_time"),
-        bool(parsed.get("all_day", False)),
-    )
-    med_key = str(parsed.get("med_key") or "").strip().lower()
-    if med_key == "none":
-        med_key = ""
-    if med_key not in {"", "calpol", "nurofen", "custom"}:
-        med_key = "custom" if entry_type == "med" else ""
-    med_name = str(parsed.get("med_name") or "").strip()
-    if entry_type == "med" and not med_name:
-        if med_key == "calpol":
-            med_name = "Calpol (Paracetamol)"
-        elif med_key == "nurofen":
-            med_name = "Nurofen (Ibuprofen)"
-    dose = str(parsed.get("dose") or "").strip()
-    raw_temp = parsed.get("temp_c")
-    temp_c: float | None = None
-    if raw_temp is not None:
-        try:
-            temp_c = round(float(raw_temp), 1)
-        except (TypeError, ValueError):
-            temp_c = None
+    if isinstance(parsed, dict) and "items" in parsed:
+        raw_items = parsed.get("items") if isinstance(parsed.get("items"), list) else []
+        transcript = str(parsed.get("transcript") or clean_text).strip()
+    elif isinstance(parsed, dict):
+        raw_items = [parsed]
+        transcript = str(parsed.get("transcript") or clean_text).strip()
+    else:
+        raw_items = []
+        transcript = clean_text
 
-    title = str(parsed.get("title") or "").strip()
-    if not title:
-        if entry_type == "med" and (med_name or med_key):
-            title = f"{med_name or med_key}{(' ' + dose) if dose else ''}"
-        elif entry_type == "temp" and temp_c is not None:
-            title = f"Temp {temp_c:.1f}°C"
-        else:
-            raise ValueError("Didn't catch a task — try saying or typing it again.")
-    rec = str(parsed.get("recurrence") or "").strip().lower()
-    if rec == "none" or rec not in {"", "daily", "weekdays", "weekly", "monthly"}:
-        rec = ""
+    normalized_items: list[dict[str, Any]] = []
+    for raw_item in raw_items[:10]:
+        if not isinstance(raw_item, dict):
+            continue
+        entry_type = str(raw_item.get("entry_type") or "task").strip().lower()
+        if entry_type not in {"task", "med", "temp"}:
+            entry_type = "task"
+        matched = _match_member(raw_item.get("assigned_to_name"), members)
+        matched_kid = _match_kid(raw_item.get("kid_name"), kids)
+        due_at, all_day = _combine_due(
+            raw_item.get("due_date"),
+            raw_item.get("due_time"),
+            bool(raw_item.get("all_day", False)),
+        )
+        med_key = str(raw_item.get("med_key") or "").strip().lower()
+        if med_key == "none":
+            med_key = ""
+        if med_key not in {"", "calpol", "nurofen", "custom"}:
+            med_key = "custom" if entry_type == "med" else ""
+        med_name = str(raw_item.get("med_name") or "").strip()
+        if entry_type == "med" and not med_name:
+            if med_key == "calpol":
+                med_name = "Calpol (Paracetamol)"
+            elif med_key == "nurofen":
+                med_name = "Nurofen (Ibuprofen)"
+        dose = str(raw_item.get("dose") or "").strip()
+        raw_temp = raw_item.get("temp_c")
+        temp_c: float | None = None
+        if raw_temp is not None:
+            try:
+                temp_c = round(float(raw_temp), 1)
+            except (TypeError, ValueError):
+                temp_c = None
+
+        title = str(raw_item.get("title") or "").strip()
+        if not title:
+            if entry_type == "med" and (med_name or med_key):
+                title = f"{med_name or med_key}{(' ' + dose) if dose else ''}"
+            elif entry_type == "temp" and temp_c is not None:
+                title = f"Temp {temp_c:.1f}°C"
+            else:
+                continue
+        rec = str(raw_item.get("recurrence") or "").strip().lower()
+        if rec == "none" or rec not in {"", "daily", "weekdays", "weekly", "monthly"}:
+            rec = ""
+        normalized_items.append(
+            {
+                "entry_type": entry_type,
+                "transcript": transcript,
+                "title": title,
+                "assigned_to_id": matched["id"] if matched else None,
+                "assigned_to_name": matched["name"] if matched else None,
+                "kid_id": matched_kid["id"] if matched_kid else None,
+                "kid_name": matched_kid["name"] if matched_kid else (str(raw_item.get("kid_name") or "").strip() or None),
+                "med_key": med_key,
+                "med_name": med_name,
+                "dose": dose,
+                "temp_c": temp_c,
+                "due_at": due_at,
+                "all_day": all_day,
+                "recurrence": rec,
+                "notes": str(raw_item.get("notes") or "").strip(),
+                "location": str(raw_item.get("location") or "").strip(),
+                "parsed_by": "gemini",
+                "model_used": model_used,
+            }
+        )
+
+    if not normalized_items:
+        raise ValueError("Didn't catch a task — try saying or typing it again.")
+
     return {
-        "entry_type": entry_type,
-        "transcript": str(parsed.get("transcript") or clean_text).strip(),
-        "title": title,
-        "assigned_to_id": matched["id"] if matched else None,
-        "assigned_to_name": matched["name"] if matched else None,
-        "kid_id": matched_kid["id"] if matched_kid else None,
-        "kid_name": matched_kid["name"] if matched_kid else (str(parsed.get("kid_name") or "").strip() or None),
-        "med_key": med_key,
-        "med_name": med_name,
-        "dose": dose,
-        "temp_c": temp_c,
-        "due_at": due_at,
-        "all_day": all_day,
-        "recurrence": rec,
-        "notes": str(parsed.get("notes") or "").strip(),
-        "location": str(parsed.get("location") or "").strip(),
+        **normalized_items[0],
+        "transcript": transcript,
+        "items": normalized_items,
         "parsed_by": "gemini",
         "model_used": model_used,
     }

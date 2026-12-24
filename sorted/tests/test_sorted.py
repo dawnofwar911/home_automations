@@ -1488,6 +1488,135 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed["recurrence"], "")
         self.assertEqual(parsed["med_key"], "")
 
+    async def test_parse_splits_multiple_tasks_fallback_and_keeps_combined_errand(self) -> None:
+        alex, sam = self._seed_two_parents()
+
+        # Combined errand must stay 1 task
+        single_resp = await self.client.post(
+            "/api/parse",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"text": "Buy milk and nappies tomorrow for Sam"},
+        )
+        self.assertEqual(single_resp.status, 200)
+        single = await single_resp.json()
+        self.assertEqual(len(single["items"]), 1)
+        self.assertIn("milk and nappies", single["items"][0]["title"].lower())
+        self.assertEqual(single["items"][0]["assigned_to_id"], sam["id"])
+
+        # Two separate assignments/times must split into 2 tasks
+        split_resp = await self.client.post(
+            "/api/parse",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"text": "Put the bins out tonight at 8pm for Alex and book the dentist tomorrow at 2pm for Sam"},
+        )
+        self.assertEqual(split_resp.status, 200)
+        split_data = await split_resp.json()
+        self.assertEqual(len(split_data["items"]), 2)
+        first, second = split_data["items"]
+        self.assertEqual(first["assigned_to_id"], alex["id"])
+        self.assertTrue(first["due_at"].endswith("T20:00"))
+        self.assertEqual(second["assigned_to_id"], sam["id"])
+        self.assertTrue(second["due_at"].endswith("T14:00"))
+
+    async def test_parse_gemini_multi_item_split_mocked(self) -> None:
+        alex, sam = self._seed_two_parents()
+        gemini_cfg = AppConfig(gemini_api_key="fake-key", gemini_model="gemini-flash-lite-latest")
+        reply = _FakeResponse(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "transcript": "Alex put bins out at 8pm and Sam book dentist tomorrow at 2pm",
+                                            "items": [
+                                                {
+                                                    "entry_type": "task",
+                                                    "title": "Put bins out",
+                                                    "assigned_to_name": "Alex",
+                                                    "kid_name": None,
+                                                    "med_key": "none",
+                                                    "med_name": "",
+                                                    "dose": "",
+                                                    "temp_c": None,
+                                                    "due_date": "2026-12-24",
+                                                    "due_time": "20:00",
+                                                    "all_day": False,
+                                                    "recurrence": "none",
+                                                    "notes": "",
+                                                    "location": "",
+                                                },
+                                                {
+                                                    "entry_type": "task",
+                                                    "title": "Book dentist",
+                                                    "assigned_to_name": "Sam",
+                                                    "kid_name": None,
+                                                    "med_key": "none",
+                                                    "med_name": "",
+                                                    "dose": "",
+                                                    "temp_c": None,
+                                                    "due_date": "2026-12-25",
+                                                    "due_time": "14:00",
+                                                    "all_day": False,
+                                                    "recurrence": "none",
+                                                    "notes": "",
+                                                    "location": "",
+                                                },
+                                            ],
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+        parsed = await parse_capture(
+            text="Alex put bins out at 8pm and Sam book dentist tomorrow at 2pm",
+            audio_base64=None,
+            audio_mime=None,
+            members=[alex, sam],
+            now_local=datetime(2026, 12, 24, 12, 0, tzinfo=ZoneInfo("Europe/London")),
+            config=gemini_cfg,
+            session=_FakeSession(reply),  # type: ignore[arg-type]
+        )
+        self.assertEqual(parsed["parsed_by"], "gemini")
+        self.assertEqual(len(parsed["items"]), 2)
+        self.assertEqual(parsed["items"][0]["assigned_to_id"], alex["id"])
+        self.assertEqual(parsed["items"][0]["due_at"], "2026-12-24T20:00")
+        self.assertEqual(parsed["items"][1]["assigned_to_id"], sam["id"])
+        self.assertEqual(parsed["items"][1]["due_at"], "2026-12-25T14:00")
+
+    async def test_ha_assist_capture_creates_multiple_split_tasks(self) -> None:
+        tz = ZoneInfo("Europe/London")
+        db = Database(self.db_path)
+        try:
+            alex = db.create_member("Alex", ha_user_name="alex")
+            sam = db.create_member("Sam", ha_user_name="sam")
+            ha = HAClient(self.config)
+            first = await ha.handle_assist_capture(
+                {
+                    "text": "Put bins out at 8pm for Alex and book dentist tomorrow at 2pm for Sam",
+                    "created_by": "alex",
+                },
+                db,
+                now_local=datetime(2026, 12, 24, 12, 0, tzinfo=tz),
+            )
+            self.assertIsNotNone(first)
+            all_tasks = db.list_tasks()
+            self.assertEqual(len(all_tasks), 2)
+            assignees = {t["assigned_to"] for t in all_tasks}
+            self.assertEqual(assignees, {alex["id"], sam["id"]})
+            notifs = db.list_notifications()
+            confirm = next(n for n in notifs if n["title"] == "Sorted via Assist")
+            self.assertIn("Added 2 tasks", confirm["message"])
+        finally:
+            db.close()
+
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")

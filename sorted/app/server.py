@@ -545,15 +545,30 @@ async def handle_parse(request: web.Request) -> web.Response:
     except RuntimeError as exc:
         return web.json_response({"error": str(exc)}, status=502)
 
-    activity_logger.info(
-        "[%s] parsed (%s/%s): '%s' -> %s (due=%s)",
-        _actor_label(current, request),
-        parsed.get("parsed_by", "unknown"),
-        parsed.get("model_used") or "local",
-        parsed.get("title", ""),
-        parsed.get("assigned_to_name") or "unassigned",
-        parsed.get("due_at") or "none",
-    )
+    parsed_items = parsed.get("items") or [parsed]
+    if len(parsed_items) > 1:
+        summary = "; ".join(
+            f"'{it.get('title', '')}' -> {it.get('assigned_to_name') or it.get('kid_name') or 'unassigned'}"
+            for it in parsed_items
+        )
+        activity_logger.info(
+            "[%s] parsed %s items (%s/%s): %s",
+            _actor_label(current, request),
+            len(parsed_items),
+            parsed.get("parsed_by", "unknown"),
+            parsed.get("model_used") or "local",
+            summary,
+        )
+    else:
+        activity_logger.info(
+            "[%s] parsed (%s/%s): '%s' -> %s (due=%s)",
+            _actor_label(current, request),
+            parsed.get("parsed_by", "unknown"),
+            parsed.get("model_used") or "local",
+            parsed.get("title", ""),
+            parsed.get("assigned_to_name") or "unassigned",
+            parsed.get("due_at") or "none",
+        )
     return web.json_response(parsed)
 
 

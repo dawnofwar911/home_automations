@@ -48,6 +48,7 @@ const state = {
   timezone: "",
   activeTab: "for_me",
   selectedAssigneeId: null,
+  draftItems: [],
   openInlinePanel: null, // { taskId, type: 'reschedule' | 'decline' | 'edit' }
   openNotifReschedule: null, // { logId, action }
   mediaRecorder: null,
@@ -447,6 +448,10 @@ function renderAssigneePills() {
 }
 
 function openConfirmCard(parsed = {}, sourceLabel = "Check details before saving") {
+  state.draftItems = [];
+  el("confirmSingleFields").hidden = false;
+  el("confirmBatchList").hidden = true;
+  el("confirmBatchList").innerHTML = "";
   el("confirmSourceLabel").textContent = sourceLabel;
   const warnEl = el("confirmWarning");
   if (parsed.warning) {
@@ -487,7 +492,160 @@ function openConfirmCard(parsed = {}, sourceLabel = "Check details before saving
 }
 
 function closeConfirmCard() {
+  state.draftItems = [];
+  el("confirmBatchList").hidden = true;
+  el("confirmBatchList").innerHTML = "";
+  el("confirmSingleFields").hidden = false;
   el("confirmCard").hidden = true;
+}
+
+function buildDraftItem(item) {
+  const entryType = item.entry_type === "med" || item.entry_type === "temp" ? item.entry_type : "task";
+  const defaultMember =
+    state.currentMember
+      ? (state.members.find((m) => m.id !== state.currentMember.id) || state.currentMember)
+      : state.members[0];
+  const kids = (state.meds && state.meds.kids) || [];
+  const dueAt = item.due_at || "";
+  if (entryType === "med" || entryType === "temp") {
+    const dtParts = formatLocalDateTimeInputs(dueAt || null);
+    return {
+      entry_type: entryType,
+      kid_id: item.kid_id || (kids[0] ? kids[0].id : null),
+      med_key: item.med_key || "custom",
+      med_name: item.med_name || "",
+      dose: item.dose || "",
+      temp_c: item.temp_c != null ? String(item.temp_c) : "",
+      date: dtParts.date,
+      time: dtParts.time,
+      notes: item.notes || "",
+    };
+  }
+  const hasTime = Boolean(dueAt && dueAt.includes("T"));
+  return {
+    entry_type: "task",
+    title: item.title || "",
+    assigned_to: item.assigned_to_id || (defaultMember ? defaultMember.id : null),
+    date: dueAt ? dueAt.slice(0, 10) : "",
+    time: hasTime ? dueAt.split("T")[1].slice(0, 5) : "",
+    all_day: Boolean(item.all_day || (dueAt && !hasTime) || !dueAt),
+    recurrence: item.recurrence || "",
+    notes: item.notes || "",
+    location: item.location || "",
+  };
+}
+
+function renderBatchConfirmList() {
+  const listEl = el("confirmBatchList");
+  const kids = (state.meds && state.meds.kids) || [];
+  listEl.innerHTML = state.draftItems
+    .map((draft, idx) => {
+      const removeBtn = `<button type="button" class="link-btn" data-batch-remove="${idx}">Remove</button>`;
+      if (draft.entry_type === "med") {
+        const kidOpts = kids
+          .map((k) => `<option value="${k.id}" ${k.id === draft.kid_id ? "selected" : ""}>${escapeHtml(k.name)}</option>`)
+          .join("");
+        return `
+          <div class="batch-item-card" data-batch-index="${idx}">
+            <div class="batch-item-head">
+              <span class="batch-item-tag">💊 Medicine ${idx + 1}</span>
+              ${removeBtn}
+            </div>
+            <div class="field-row">
+              <label class="field"><span>Child</span><select data-batch-field="kid_id">${kidOpts || '<option value="">Add a child in Meds</option>'}</select></label>
+              <label class="field"><span>Medicine</span><input type="text" data-batch-field="med_name" value="${escapeHtml(draft.med_name || draft.med_key)}" placeholder="Calpol"></label>
+            </div>
+            <div class="field-row">
+              <label class="field"><span>Dose</span><input type="text" data-batch-field="dose" value="${escapeHtml(draft.dose)}" placeholder="5ml"></label>
+              <label class="field"><span>Time</span><input type="time" data-batch-field="time" value="${escapeHtml(draft.time)}"></label>
+            </div>
+          </div>`;
+      }
+      if (draft.entry_type === "temp") {
+        const kidOpts = kids
+          .map((k) => `<option value="${k.id}" ${k.id === draft.kid_id ? "selected" : ""}>${escapeHtml(k.name)}</option>`)
+          .join("");
+        return `
+          <div class="batch-item-card" data-batch-index="${idx}">
+            <div class="batch-item-head">
+              <span class="batch-item-tag">🌡️ Temperature ${idx + 1}</span>
+              ${removeBtn}
+            </div>
+            <div class="field-row">
+              <label class="field"><span>Child</span><select data-batch-field="kid_id">${kidOpts || '<option value="">Add a child in Meds</option>'}</select></label>
+              <label class="field"><span>Temp (°C)</span><input type="number" step="0.1" min="34" max="43" data-batch-field="temp_c" value="${escapeHtml(draft.temp_c)}"></label>
+            </div>
+            <div class="field-row">
+              <label class="field"><span>Date</span><input type="date" data-batch-field="date" value="${escapeHtml(draft.date)}"></label>
+              <label class="field"><span>Time</span><input type="time" data-batch-field="time" value="${escapeHtml(draft.time)}"></label>
+            </div>
+          </div>`;
+      }
+      const pills = state.members
+        .map(
+          (m) => `
+          <button type="button" class="assignee-pill ${m.id === draft.assigned_to ? "is-selected" : ""}" style="--pill-color:${escapeHtml(m.color)}" data-batch-assignee="${m.id}" data-batch-index="${idx}">
+            <span class="dot" style="background:${escapeHtml(m.color)}"></span>
+            ${escapeHtml(m.name)}
+          </button>`
+        )
+        .join("");
+      return `
+        <div class="batch-item-card" data-batch-index="${idx}">
+          <div class="batch-item-head">
+            <span class="batch-item-tag">Task ${idx + 1}</span>
+            ${removeBtn}
+          </div>
+          <label class="field">
+            <span>Task</span>
+            <input type="text" data-batch-field="title" value="${escapeHtml(draft.title)}" placeholder="What needs sorting?">
+          </label>
+          <div class="field">
+            <span>Who’s handling it?</span>
+            <div class="assignee-pills">${pills}</div>
+          </div>
+          <div class="field-row">
+            <label class="field"><span>Date</span><input type="date" data-batch-field="date" value="${escapeHtml(draft.date)}"></label>
+            <label class="field" ${draft.all_day ? "hidden" : ""}><span>Time</span><input type="time" data-batch-field="time" value="${escapeHtml(draft.time)}"></label>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" data-batch-field="all_day" ${draft.all_day ? "checked" : ""}>
+            <span>All day</span>
+          </label>
+          <div class="field-row">
+            <label class="field">
+              <span>Repeat</span>
+              <select data-batch-field="recurrence">
+                <option value="" ${!draft.recurrence ? "selected" : ""}>Once</option>
+                <option value="daily" ${draft.recurrence === "daily" ? "selected" : ""}>Daily</option>
+                <option value="weekdays" ${draft.recurrence === "weekdays" ? "selected" : ""}>Weekdays</option>
+                <option value="weekly" ${draft.recurrence === "weekly" ? "selected" : ""}>Weekly</option>
+                <option value="monthly" ${draft.recurrence === "monthly" ? "selected" : ""}>Monthly</option>
+              </select>
+            </label>
+            <label class="field"><span>Notes (optional)</span><input type="text" data-batch-field="notes" value="${escapeHtml(draft.notes)}" placeholder="Extra context…"></label>
+          </div>
+        </div>`;
+    })
+    .join("");
+  const n = state.draftItems.length;
+  el("confirmSaveBtn").textContent = n === 1 ? "Save 1 item" : `Save all ${n} items`;
+}
+
+function openBatchConfirmCard(items, warning, sourceLabel) {
+  state.draftItems = items.map(buildDraftItem);
+  el("confirmSourceLabel").textContent = sourceLabel;
+  const warnEl = el("confirmWarning");
+  if (warning) {
+    warnEl.textContent = warning;
+    warnEl.hidden = false;
+  } else {
+    warnEl.hidden = true;
+  }
+  el("confirmSingleFields").hidden = true;
+  el("confirmBatchList").hidden = false;
+  renderBatchConfirmList();
+  el("confirmCard").hidden = false;
 }
 
 function ensureSelectedKid() {
@@ -502,44 +660,57 @@ function ensureSelectedKid() {
 }
 
 function handleParsedCaptureResult(parsed, sourceLabel) {
-  if (parsed.entry_type === "med" || parsed.entry_type === "temp") {
-    el("captureInput").value = parsed.transcript || el("captureInput").value;
+  const items = Array.isArray(parsed.items) && parsed.items.length ? parsed.items : [parsed];
+  if (items.length > 1) {
+    const parserTag = parsed.parsed_by === "gemini" ? "by Gemini" : "locally";
+    openBatchConfirmCard(
+      items,
+      parsed.warning || "",
+      `Split into ${items.length} items ${parserTag} — review before saving`
+    );
+    showToast(`Split into ${items.length} items — check & tap Save all`);
+    return;
+  }
+
+  const single = { ...items[0], warning: parsed.warning || items[0].warning || "" };
+  if (single.entry_type === "med" || single.entry_type === "temp") {
+    el("captureInput").value = parsed.transcript || single.transcript || el("captureInput").value;
     closeConfirmCard();
     state.activeTab = "meds";
     ensureSelectedKid();
-    if (parsed.kid_id) {
-      state.selectedKidId = parsed.kid_id;
+    if (single.kid_id) {
+      state.selectedKidId = single.kid_id;
     }
     const formType =
-      parsed.entry_type === "temp"
+      single.entry_type === "temp"
         ? "temp"
-        : parsed.med_key === "nurofen"
+        : single.med_key === "nurofen"
           ? "nurofen"
-          : parsed.med_key === "calpol"
+          : single.med_key === "calpol"
             ? "calpol"
             : "custom";
-    const dtParts = formatLocalDateTimeInputs(parsed.due_at || null);
+    const dtParts = formatLocalDateTimeInputs(single.due_at || null);
     state.openMedForm = {
       type: formType,
       prefill: {
-        med_name: parsed.med_name || "",
-        dose: parsed.dose || "",
-        temp_c: parsed.temp_c != null ? String(parsed.temp_c) : "",
+        med_name: single.med_name || "",
+        dose: single.dose || "",
+        temp_c: single.temp_c != null ? String(single.temp_c) : "",
         date: dtParts.date,
         time: dtParts.time,
-        notes: parsed.notes || "",
+        notes: single.notes || "",
       },
     };
     updateTabsUI();
     renderTimeline();
     showToast(
-      parsed.entry_type === "temp"
+      single.entry_type === "temp"
         ? "Parsed temperature — check & tap Log"
         : "Parsed medicine — check & tap Log dose"
     );
     return;
   }
-  openConfirmCard(parsed, sourceLabel);
+  openConfirmCard(single, sourceLabel);
 }
 
 async function handleParseText() {
@@ -698,6 +869,91 @@ async function toggleRecording() {
 }
 
 async function handleSaveConfirmedTask() {
+  if (state.draftItems.length > 0) {
+    for (let i = 0; i < state.draftItems.length; i += 1) {
+      const d = state.draftItems[i];
+      if (d.entry_type === "task" && !String(d.title || "").trim()) {
+        showToast(`Please enter a title for Task ${i + 1}.`);
+        return;
+      }
+      if ((d.entry_type === "med" || d.entry_type === "temp") && !d.kid_id) {
+        showToast("Add a child in the Meds tab first.");
+        return;
+      }
+      if (d.entry_type === "temp" && (!d.temp_c || Number.isNaN(Number(d.temp_c)))) {
+        showToast(`Enter a valid temperature for item ${i + 1}.`);
+        return;
+      }
+    }
+
+    const btn = el("confirmSaveBtn");
+    btn.disabled = true;
+    try {
+      let tasksSaved = 0;
+      let medsSaved = 0;
+      let tempsSaved = 0;
+      for (const d of state.draftItems) {
+        if (d.entry_type === "med") {
+          await api("api/meds", {
+            method: "POST",
+            body: JSON.stringify({
+              kid_id: Number(d.kid_id),
+              med_key: d.med_key || "custom",
+              med_name: String(d.med_name || "").trim(),
+              dose: String(d.dose || "").trim(),
+              given_at: d.date && d.time ? `${d.date}T${d.time}` : null,
+              notes: String(d.notes || "").trim(),
+              notify_when_safe: true,
+            }),
+          });
+          medsSaved += 1;
+        } else if (d.entry_type === "temp") {
+          await api("api/temps", {
+            method: "POST",
+            body: JSON.stringify({
+              kid_id: Number(d.kid_id),
+              temp_c: Number(d.temp_c),
+              measured_at: d.date && d.time ? `${d.date}T${d.time}` : null,
+              notes: String(d.notes || "").trim(),
+            }),
+          });
+          tempsSaved += 1;
+        } else {
+          const allDay = Boolean(d.all_day || !d.time);
+          const dueAt = d.date ? (allDay ? d.date : `${d.date}T${d.time}`) : null;
+          const assignedTo = Number(d.assigned_to || (state.currentMember && state.currentMember.id));
+          await api("api/tasks", {
+            method: "POST",
+            body: JSON.stringify({
+              title: String(d.title || "").trim(),
+              notes: String(d.notes || "").trim(),
+              location: String(d.location || "").trim(),
+              assigned_to: assignedTo,
+              created_by: state.currentMember ? state.currentMember.id : assignedTo,
+              due_at: dueAt,
+              all_day: allDay,
+              recurrence: d.recurrence || "",
+            }),
+          });
+          tasksSaved += 1;
+        }
+      }
+      el("captureInput").value = "";
+      closeConfirmCard();
+      await refreshTasksAndNotifs();
+      const parts = [];
+      if (tasksSaved) parts.push(`${tasksSaved} task${tasksSaved === 1 ? "" : "s"}`);
+      if (medsSaved) parts.push(`${medsSaved} dose${medsSaved === 1 ? "" : "s"}`);
+      if (tempsSaved) parts.push(`${tempsSaved} temp${tempsSaved === 1 ? "" : "s"}`);
+      showToast(`Saved ${parts.join(", ")}`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
+    return;
+  }
+
   const title = el("confirmTitle").value.trim();
   if (!title) {
     showToast("Please enter a task title.");
@@ -1535,6 +1791,28 @@ function initEvents() {
       return;
     }
 
+    const batchRemoveBtn = e.target.closest("[data-batch-remove]");
+    if (batchRemoveBtn) {
+      const idx = Number(batchRemoveBtn.dataset.batchRemove);
+      state.draftItems.splice(idx, 1);
+      if (state.draftItems.length === 0) {
+        closeConfirmCard();
+      } else {
+        renderBatchConfirmList();
+      }
+      return;
+    }
+
+    const batchAssigneeBtn = e.target.closest("[data-batch-assignee]");
+    if (batchAssigneeBtn) {
+      const idx = Number(batchAssigneeBtn.dataset.batchIndex);
+      if (state.draftItems[idx]) {
+        state.draftItems[idx].assigned_to = Number(batchAssigneeBtn.dataset.batchAssignee);
+        renderBatchConfirmList();
+      }
+      return;
+    }
+
     const assigneeBtn = e.target.closest("[data-pick-assignee]");
     if (assigneeBtn) {
       state.selectedAssigneeId = Number(assigneeBtn.dataset.pickAssignee);
@@ -2075,7 +2353,35 @@ function initEvents() {
     el("confirmTimeField").hidden = e.target.checked;
   });
 
+  document.addEventListener("input", (e) => {
+    const batchCard = e.target.closest("[data-batch-index]");
+    const fieldEl = e.target.closest("[data-batch-field]");
+    if (batchCard && fieldEl && fieldEl.type !== "checkbox") {
+      const idx = Number(batchCard.dataset.batchIndex);
+      const field = fieldEl.dataset.batchField;
+      if (state.draftItems[idx]) {
+        state.draftItems[idx][field] = field === "kid_id" ? Number(fieldEl.value) : fieldEl.value;
+      }
+    }
+  });
+
   document.addEventListener("change", (e) => {
+    const batchCard = e.target.closest("[data-batch-index]");
+    const fieldEl = e.target.closest("[data-batch-field]");
+    if (batchCard && fieldEl) {
+      const idx = Number(batchCard.dataset.batchIndex);
+      const field = fieldEl.dataset.batchField;
+      if (state.draftItems[idx]) {
+        if (fieldEl.type === "checkbox") {
+          state.draftItems[idx][field] = fieldEl.checked;
+          renderBatchConfirmList();
+        } else {
+          state.draftItems[idx][field] = field === "kid_id" ? Number(fieldEl.value) : fieldEl.value;
+        }
+      }
+      return;
+    }
+
     const toggle = e.target.closest("[data-edit-all-day]");
     if (toggle) {
       const taskId = toggle.dataset.editAllDay;

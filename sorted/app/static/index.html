@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#4F46E5">
   <title>Sorted — Family Handoff</title>
-  <link rel="stylesheet" href="static/style.css?v=0.3.1">
+  <link rel="stylesheet" href="static/style.css?v=0.4.0">
 </head>
 <body>
   <div class="app-shell">
@@ -86,53 +86,57 @@
         </div>
         <div class="confirm-warning" id="confirmWarning" hidden></div>
 
-        <label class="field">
-          <span>Task</span>
-          <input type="text" id="confirmTitle" placeholder="What needs sorting?">
-        </label>
+        <div id="confirmSingleFields">
+          <label class="field">
+            <span>Task</span>
+            <input type="text" id="confirmTitle" placeholder="What needs sorting?">
+          </label>
 
-        <div class="field">
-          <span>Who’s handling it?</span>
-          <div class="assignee-pills" id="confirmAssignees"></div>
+          <div class="field">
+            <span>Who’s handling it?</span>
+            <div class="assignee-pills" id="confirmAssignees"></div>
+          </div>
+
+          <div class="field-row">
+            <label class="field">
+              <span>Date</span>
+              <input type="date" id="confirmDate">
+            </label>
+            <label class="field" id="confirmTimeField">
+              <span>Time</span>
+              <input type="time" id="confirmTime">
+            </label>
+          </div>
+
+          <label class="checkbox-row">
+            <input type="checkbox" id="confirmAllDay">
+            <span>All day (no specific time)</span>
+          </label>
+
+          <label class="field">
+            <span>Repeat</span>
+            <select id="confirmRecurrence">
+              <option value="">Once (no repeat)</option>
+              <option value="daily">Every day</option>
+              <option value="weekdays">Weekdays (Mon–Fri)</option>
+              <option value="weekly">Every week</option>
+              <option value="monthly">Every month</option>
+            </select>
+          </label>
+
+          <div class="field-row">
+            <label class="field">
+              <span>Notes (optional)</span>
+              <input type="text" id="confirmNotes" placeholder="Extra context…">
+            </label>
+            <label class="field">
+              <span>Location (optional)</span>
+              <input type="text" id="confirmLocation" placeholder="Where?">
+            </label>
+          </div>
         </div>
 
-        <div class="field-row">
-          <label class="field">
-            <span>Date</span>
-            <input type="date" id="confirmDate">
-          </label>
-          <label class="field" id="confirmTimeField">
-            <span>Time</span>
-            <input type="time" id="confirmTime">
-          </label>
-        </div>
-
-        <label class="checkbox-row">
-          <input type="checkbox" id="confirmAllDay">
-          <span>All day (no specific time)</span>
-        </label>
-
-        <label class="field">
-          <span>Repeat</span>
-          <select id="confirmRecurrence">
-            <option value="">Once (no repeat)</option>
-            <option value="daily">Every day</option>
-            <option value="weekdays">Weekdays (Mon–Fri)</option>
-            <option value="weekly">Every week</option>
-            <option value="monthly">Every month</option>
-          </select>
-        </label>
-
-        <div class="field-row">
-          <label class="field">
-            <span>Notes (optional)</span>
-            <input type="text" id="confirmNotes" placeholder="Extra context…">
-          </label>
-          <label class="field">
-            <span>Location (optional)</span>
-            <input type="text" id="confirmLocation" placeholder="Where?">
-          </label>
-        </div>
+        <div id="confirmBatchList" class="batch-list" hidden></div>
 
         <div class="confirm-actions">
           <button class="btn btn-ghost" id="confirmEditResetBtn" type="button">Clear</button>
@@ -232,6 +236,6 @@
   <!-- Toast -->
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="static/app.js?v=0.3.1"></script>
+  <script src="static/app.js?v=0.4.0"></script>
 </body>
 </html>
