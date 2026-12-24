@@ -445,10 +445,11 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
                 ]
             },
         )
+        sample_audio = "A" * 512
         fake_session = _FakeSession(fake_gemini_reply)
         parsed = await parse_capture(
             text=None,
-            audio_base64="AAAA",
+            audio_base64=sample_audio,
             audio_mime="audio/webm;codecs=opus",
             members=[alex, sam],
             now_local=datetime(2026, 12, 23, 12, 0, tzinfo=ZoneInfo("Europe/London")),
@@ -464,7 +465,7 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         # Confirm audio inline_data was included and mime stripped cleanly
         sent_parts = fake_session.calls[0]["json"]["contents"][0]["parts"]
         self.assertEqual(sent_parts[0]["inline_data"]["mime_type"], "audio/webm")
-        self.assertEqual(sent_parts[0]["inline_data"]["data"], "AAAA")
+        self.assertEqual(sent_parts[0]["inline_data"]["data"], sample_audio)
         self.assertEqual(fake_session.calls[0]["headers"]["x-goog-api-key"], "fake-test-key")
 
     async def test_parse_gemini_fails_over_on_503(self) -> None:
@@ -942,6 +943,64 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
             n for n in notifs if "approved the new time" in n["message"].lower()
         )
         self.assertIn("2026-12-24 at 11:30", approved["message"])
+
+    async def test_parse_rejects_empty_punctuation_and_empty_gemini_result(self) -> None:
+        alex, sam = self._seed_two_parents()
+
+        empty_resp = await self.client.post("/api/parse", json={"text": "   "})
+        self.assertEqual(empty_resp.status, 400)
+
+        punct_resp = await self.client.post("/api/parse", json={"text": "..."})
+        self.assertEqual(punct_resp.status, 400)
+
+        tiny_audio_resp = await self.client.post(
+            "/api/parse",
+            json={"audio_base64": "AAAA", "audio_mime": "audio/webm"},
+        )
+        self.assertEqual(tiny_audio_resp.status, 400)
+
+        gemini_cfg = AppConfig(
+            gemini_api_key="fake-test-key",
+            gemini_model="gemini-flash-lite-latest",
+        )
+        empty_reply = _FakeResponse(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "transcript": "",
+                                            "title": "",
+                                            "assigned_to_name": None,
+                                            "due_date": None,
+                                            "due_time": None,
+                                            "all_day": True,
+                                            "notes": "",
+                                            "location": "",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+        fake_session = _FakeSession(empty_reply)
+        with self.assertRaises(ValueError):
+            await parse_capture(
+                text=None,
+                audio_base64="A" * 512,
+                audio_mime="audio/webm",
+                members=[alex, sam],
+                now_local=datetime(2026, 12, 23, 12, 0, tzinfo=ZoneInfo("Europe/London")),
+                config=gemini_cfg,
+                session=fake_session,  # type: ignore[arg-type]
+            )
 
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")

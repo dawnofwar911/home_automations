@@ -424,8 +424,9 @@ function closeConfirmCard() {
 async function handleParseText() {
   const input = el("captureInput");
   const text = input.value.trim();
-  if (!text) {
-    openConfirmCard({}, "New task");
+  if (!text || !/[a-z0-9]/i.test(text)) {
+    input.focus();
+    showToast("Type a task first, tap the mic, or use + Manual entry.");
     return;
   }
   const btn = el("parseBtn");
@@ -467,6 +468,10 @@ function inferAudioMime(file) {
 }
 
 async function uploadAudioForParse(blob, mimeType) {
+  if (!blob || blob.size < 300) {
+    showToast("Didn't catch any audio — try speaking a bit longer.");
+    return;
+  }
   const hint = el("captureHint");
   hint.textContent = "Transcribing & sorting voice note…";
   try {

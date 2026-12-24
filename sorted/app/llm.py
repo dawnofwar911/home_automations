@@ -245,6 +245,10 @@ async def parse_capture(
     clean_audio = (audio_base64 or "").strip()
     if not clean_text and not clean_audio:
         raise ValueError("Provide text or an audio recording to parse.")
+    if clean_text and not clean_audio and not re.search(r"[A-Za-z0-9]", clean_text):
+        raise ValueError("Type a task first (e.g. 'Buy milk tomorrow').")
+    if clean_audio and not clean_text and len(clean_audio) < 400:
+        raise ValueError("Didn't catch any audio — try speaking a bit longer.")
 
     current_member = _match_member(current_member_name, members)
 
@@ -283,6 +287,7 @@ async def parse_capture(
         "- all_day: true if no specific time was given.\n"
         "- notes: any extra context (keep concise, empty string if none).\n"
         "- location: place/clinic/shop if mentioned, else empty string.\n"
+        "- NEVER invent or guess a task. If the audio is silent/unintelligible or the message contains no actionable task or reminder, return empty strings for transcript and title.\n"
     )
     if clean_text:
         prompt += f"\nMessage: {clean_text}"
@@ -389,7 +394,9 @@ async def parse_capture(
         parsed.get("due_time"),
         bool(parsed.get("all_day", False)),
     )
-    title = str(parsed.get("title") or clean_text or "New task").strip()
+    title = str(parsed.get("title") or "").strip()
+    if not title:
+        raise ValueError("Didn't catch a task — try saying or typing it again.")
     return {
         "transcript": str(parsed.get("transcript") or clean_text).strip(),
         "title": title,
