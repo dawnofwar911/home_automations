@@ -15,11 +15,12 @@ from aiohttp import web
 
 from .config import AppConfig, load_config, save_local_dotenv_values
 from .db import Database
-from .ha_client import ACTION_RE, HAClient
+from .ha_client import ACTION_RE, HAClient, _format_due_brief
 from .llm import parse_capture
 from .reminders import resolve_timezone, run_reminder_loop
 
 logger = logging.getLogger("sorted.server")
+activity_logger = logging.getLogger("sorted.activity")
 STATIC_DIR = Path(__file__).parent / "static"
 
 DB_KEY = web.AppKey("db", Database)
@@ -91,6 +92,15 @@ def _resolve_current_member(
         return matched
 
     return members[0]
+
+
+def _actor_label(actor: dict[str, Any] | None, request: web.Request) -> str:
+    if not actor:
+        return "unknown"
+    ha_user = request.headers.get("X-Remote-User-Name") or ""
+    if ha_user and ha_user.lower() != actor["name"].lower():
+        return f"{actor['name']} (ha:{ha_user})"
+    return actor["name"]
 
 
 async def _json_body(request: web.Request) -> dict[str, Any]:
@@ -190,6 +200,14 @@ async def handle_create_task(request: web.Request) -> web.Response:
     if assigned_to != created_by:
         await ha.send_task_handoff(db, task, assignee, creator)
 
+    activity_logger.info(
+        "[%s] created task #%s '%s' -> %s (due=%s)",
+        _actor_label(creator, request),
+        task["id"],
+        task["title"],
+        assignee["name"],
+        task.get("due_at") or "anytime",
+    )
     broadcast_change(request.app, "task_created")
     return web.json_response({"task": task}, status=201)
 
@@ -266,16 +284,48 @@ async def handle_update_task(request: web.Request) -> web.Response:
             await ha.send_task_handoff(db, task, assignee, actor)
         elif actor and task["assigned_to"] == actor["id"] and prev_assignee and prev_assignee["id"] != actor["id"]:
             await ha.send_status_update(db, task, prev_assignee, actor, "took over")
+        activity_logger.info(
+            "[%s] reassigned task #%s '%s' (%s -> %s, status=%s)",
+            _actor_label(current, request),
+            task["id"],
+            task["title"],
+            prev_assignee["name"] if prev_assignee else prev_assigned_to,
+            assignee["name"] if assignee else task["assigned_to"],
+            task["status"],
+        )
     elif title_needs_reconfirm and current:
         assignee = db.get_member(task["assigned_to"])
         if assignee:
             await ha.clear_task_notification(assignee, task_id)
             await ha.send_task_handoff(db, task, assignee, current)
+        activity_logger.info(
+            "[%s] updated title on task #%s '%s' (flipped to pending for re-confirm)",
+            _actor_label(current, request),
+            task["id"],
+            task["title"],
+        )
     elif changed_fields and task["created_by"] != task["assigned_to"] and current:
         other_id = task["assigned_to"] if current["id"] == task["created_by"] else task["created_by"]
         other_parent = db.get_member(other_id)
         if other_parent:
             await ha.send_task_updated(db, task, other_parent, current, changed_fields)
+        activity_logger.info(
+            "[%s] updated task #%s '%s' (changed=%s, status=%s)",
+            _actor_label(current, request),
+            task["id"],
+            task["title"],
+            ",".join(changed_fields),
+            task["status"],
+        )
+    elif changed_fields:
+        activity_logger.info(
+            "[%s] updated task #%s '%s' (changed=%s, status=%s)",
+            _actor_label(current, request),
+            task["id"],
+            task["title"],
+            ",".join(changed_fields),
+            task["status"],
+        )
 
     broadcast_change(request.app, "task_updated")
     return web.json_response({"task": task})
@@ -336,6 +386,18 @@ async def handle_task_action(request: web.Request) -> web.Response:
     if assignee:
         await ha.clear_task_notification(assignee, task_id)
 
+    activity_logger.info(
+        "[%s] action=%s on task #%s '%s' (status=%s, due=%s, proposed=%s%s)",
+        _actor_label(actor, request),
+        action,
+        task["id"],
+        task["title"],
+        task["status"],
+        task.get("due_at") or "anytime",
+        task.get("proposed_due_at") or "-",
+        f", note='{note}'" if note else "",
+    )
+
     # Notify the other parent about handoff status changes
     verb_map = {
         "accept": "accepted",
@@ -354,13 +416,22 @@ async def handle_task_action(request: web.Request) -> web.Response:
                 if action == "propose_reschedule"
                 else None
             )
+            notif_note = note
+            if action == "propose_reschedule" and task.get("proposed_due_at"):
+                due_summary = _format_due_brief(
+                    task["proposed_due_at"], len(task["proposed_due_at"]) == 10
+                )
+                notif_note = f"{due_summary} — {note}" if note else due_summary
+            elif action == "accept_reschedule" and task.get("due_at"):
+                due_summary = _format_due_brief(task["due_at"], bool(task.get("all_day")))
+                notif_note = due_summary
             await ha.send_status_update(
                 db,
                 task,
                 recipient,
                 actor,
                 verb_map[action],
-                note=note,
+                note=notif_note,
                 actions=notif_actions,
             )
 
@@ -394,6 +465,13 @@ async def handle_delete_task(request: web.Request) -> web.Response:
     if assignee:
         await ha.clear_task_notification(assignee, task_id)
     db.delete_task(task_id)
+    activity_logger.info(
+        "[%s] deleted task #%s '%s' (was %s)",
+        _actor_label(current, request),
+        existing["id"],
+        existing["title"],
+        existing["status"],
+    )
     if existing["status"] != "done" and is_shared and current and assignee:
         await ha.send_status_update(db, existing, assignee, current, "deleted")
     broadcast_change(request.app, "task_deleted")
@@ -425,6 +503,15 @@ async def handle_parse(request: web.Request) -> web.Response:
     except RuntimeError as exc:
         return web.json_response({"error": str(exc)}, status=502)
 
+    activity_logger.info(
+        "[%s] parsed (%s/%s): '%s' -> %s (due=%s)",
+        _actor_label(current, request),
+        parsed.get("parsed_by", "unknown"),
+        parsed.get("model_used") or "local",
+        parsed.get("title", ""),
+        parsed.get("assigned_to_name") or "unassigned",
+        parsed.get("due_at") or "none",
+    )
     return web.json_response(parsed)
 
 
@@ -447,6 +534,7 @@ async def handle_create_member(request: web.Request) -> web.Response:
         )
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
+    activity_logger.info("[Settings] added member #%s '%s'", member["id"], member["name"])
     broadcast_change(request.app, "member_created")
     return web.json_response({"member": member}, status=201)
 
@@ -461,6 +549,13 @@ async def handle_update_member(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=400)
     if not member:
         return web.json_response({"error": "Member not found."}, status=404)
+    activity_logger.info(
+        "[Settings] updated member #%s '%s' (ha_user='%s', notify='%s')",
+        member["id"],
+        member["name"],
+        member["ha_user_name"],
+        member["notify_service"] or "none",
+    )
     broadcast_change(request.app, "member_updated")
     return web.json_response({"member": member})
 
@@ -470,6 +565,7 @@ async def handle_delete_member(request: web.Request) -> web.Response:
     member_id = int(request.match_info["id"])
     if not db.delete_member(member_id):
         return web.json_response({"error": "Member not found."}, status=404)
+    activity_logger.info("[Settings] deleted member #%s", member_id)
     broadcast_change(request.app, "member_deleted")
     return web.json_response({"deleted": True})
 
@@ -760,7 +856,8 @@ def main() -> None:
     )
     mode = "Home Assistant Add-on" if cfg.is_ha_mode else "Local Dev"
     logger.info("Starting Sorted (%s) on http://0.0.0.0:%s (db: %s)", mode, cfg.port, cfg.db_path)
-    web.run_app(create_app(cfg), host="0.0.0.0", port=cfg.port, print=None)
+    access_log = logging.getLogger("aiohttp.access") if cfg.log_level == "debug" else None
+    web.run_app(create_app(cfg), host="0.0.0.0", port=cfg.port, print=None, access_log=access_log)
 
 
 if __name__ == "__main__":

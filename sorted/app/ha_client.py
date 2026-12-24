@@ -241,8 +241,28 @@ class HAClient:
         if service_name.startswith("notify."):
             service_name = service_name.split(".", 1)[1]
 
-        if not self.is_ha_mode or not self._session or not service_name:
+        action_titles = [a.get("title", "") for a in (actions or [])]
+        if not self.is_ha_mode or not self._session:
             return log_entry
+        if not service_name:
+            logger.info(
+                "[Notify -> %s (no notify_service)] %s: '%s' — '%s'",
+                member["name"],
+                kind,
+                title,
+                message,
+            )
+            return log_entry
+
+        logger.info(
+            "[Notify -> %s via notify.%s] %s: '%s' — '%s'%s",
+            member["name"],
+            service_name,
+            kind,
+            title,
+            message,
+            f" (actions={action_titles})" if action_titles else "",
+        )
 
         payload: dict[str, Any] = {
             "title": title,
@@ -510,6 +530,16 @@ class HAClient:
             return None
 
         db.mark_task_notifications_handled(task_id)
+        logger.info(
+            "[HA Action] %s%s -> task #%s '%s' now %s (due=%s, proposed=%s)",
+            action_str,
+            f" (reply='{reply_text}')" if reply_text else "",
+            updated["id"],
+            updated["title"],
+            updated["status"],
+            updated.get("due_at") or "anytime",
+            updated.get("proposed_due_at") or "-",
+        )
         if actor_member is None:
             actor_member = db.get_member(updated["assigned_to"])
         if recipient_member is None:
@@ -595,6 +625,15 @@ class HAClient:
             confirm_msg = f"Handed off '{task['title']}' to {assignee['name']}"
         else:
             confirm_msg = f"Added to For Me: {task['title']}"
+
+        logger.info(
+            "[HA Assist] %s said '%s' -> task #%s '%s' -> %s",
+            creator["name"],
+            text,
+            task["id"],
+            task["title"],
+            assignee["name"],
+        )
 
         await self._send_raw_notification(
             db=db,

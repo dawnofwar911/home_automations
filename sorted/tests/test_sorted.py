@@ -901,6 +901,48 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(updated_notif["actions"], [])
         self.assertEqual(updated_notif["resolved_label"], "Accepted")
 
+    async def test_activity_logs_record_actor_and_action(self) -> None:
+        alex, sam = self._seed_two_parents()
+        with self.assertLogs("sorted.activity", level="INFO") as captured:
+            create_resp = await self.client.post(
+                "/api/tasks",
+                headers={"X-Remote-User-Name": "alex"},
+                json={
+                    "title": "Do the hampers",
+                    "assigned_to": sam["id"],
+                    "due_at": "2026-12-24T09:00",
+                    "all_day": False,
+                },
+            )
+            task_id = (await create_resp.json())["task"]["id"]
+
+            await self.client.post(
+                f"/api/tasks/{task_id}/action",
+                headers={"X-Remote-User-Name": "sam"},
+                json={"action": "propose_reschedule", "proposed_due_at": "2026-12-24T11:30"},
+            )
+            await self.client.post(
+                f"/api/tasks/{task_id}/action",
+                headers={"X-Remote-User-Name": "alex"},
+                json={"action": "accept_reschedule"},
+            )
+
+        joined = "\n".join(captured.output)
+        self.assertIn("created task", joined)
+        self.assertIn("Do the hampers", joined)
+        self.assertIn("action=propose_reschedule", joined)
+        self.assertIn("2026-12-24T11:30", joined)
+        self.assertIn("action=accept_reschedule", joined)
+        self.assertIn(alex["name"], joined)
+        self.assertIn(sam["name"], joined)
+
+        # Approval notification includes the agreed date/time
+        notifs = (await (await self.client.get("/api/notifications")).json())["notifications"]
+        approved = next(
+            n for n in notifs if "approved the new time" in n["message"].lower()
+        )
+        self.assertIn("2026-12-24 at 11:30", approved["message"])
+
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
