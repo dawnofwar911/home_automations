@@ -55,14 +55,14 @@ RESPONSE_SCHEMA: dict[str, Any] = {
         "title": {"type": "STRING"},
         "assigned_to_name": {"type": "STRING", "nullable": True},
         "kid_name": {"type": "STRING", "nullable": True},
-        "med_key": {"type": "STRING", "enum": ["", "calpol", "nurofen", "custom"]},
+        "med_key": {"type": "STRING", "enum": ["none", "calpol", "nurofen", "custom"]},
         "med_name": {"type": "STRING"},
         "dose": {"type": "STRING"},
         "temp_c": {"type": "NUMBER", "nullable": True},
         "due_date": {"type": "STRING", "nullable": True},
         "due_time": {"type": "STRING", "nullable": True},
         "all_day": {"type": "BOOLEAN"},
-        "recurrence": {"type": "STRING", "enum": ["", "daily", "weekdays", "weekly", "monthly"]},
+        "recurrence": {"type": "STRING", "enum": ["none", "daily", "weekdays", "weekly", "monthly"]},
         "notes": {"type": "STRING"},
         "location": {"type": "STRING"},
     },
@@ -426,7 +426,7 @@ async def parse_capture(
         "- title: short, clear action title (no assignee name or date fluff unless part of the task).\n"
         "- assigned_to_name: exact name from Household members if mentioned (e.g. 'for Sam', 'it's for Alex'), else null.\n"
         "- kid_name: exact name from Children (or child's first name mentioned) for 'med'/'temp', else null.\n"
-        "- med_key: 'calpol' for Calpol/Paracetamol, 'nurofen' for Nurofen/Ibuprofen, 'custom' for other medicine given, else ''.\n"
+        "- med_key: 'calpol' for Calpol/Paracetamol, 'nurofen' for Nurofen/Ibuprofen, 'custom' for other medicine given, else 'none'.\n"
         "- med_name: medicine display name when entry_type='med', else ''.\n"
         "- dose: dosage string like '5ml' or '2.5ml' when entry_type='med', else ''.\n"
         "- temp_c: numeric Celsius temperature (e.g. 38.4) when entry_type='temp', else null.\n"
@@ -434,7 +434,7 @@ async def parse_capture(
         "- due_date: YYYY-MM-DD resolved relative to Current local date/time, or null if no date.\n"
         "- due_time: 24-hour HH:MM if a specific time is given, else null.\n"
         "- all_day: true if no specific time was given.\n"
-        "- recurrence: '' (one-off), 'daily', 'weekdays', 'weekly', or 'monthly' if repeated.\n"
+        "- recurrence: 'none' (one-off), 'daily', 'weekdays', 'weekly', or 'monthly' if repeated.\n"
         "- notes: any extra context (keep concise, empty string if none).\n"
         "- location: place/clinic/shop if mentioned, else empty string.\n"
         "- NEVER invent or guess an entry. If the audio is silent/unintelligible or the message contains no actionable task, medicine dose, or temperature, return empty strings for transcript and title.\n"
@@ -551,6 +551,8 @@ async def parse_capture(
         bool(parsed.get("all_day", False)),
     )
     med_key = str(parsed.get("med_key") or "").strip().lower()
+    if med_key == "none":
+        med_key = ""
     if med_key not in {"", "calpol", "nurofen", "custom"}:
         med_key = "custom" if entry_type == "med" else ""
     med_name = str(parsed.get("med_name") or "").strip()
@@ -577,7 +579,7 @@ async def parse_capture(
         else:
             raise ValueError("Didn't catch a task — try saying or typing it again.")
     rec = str(parsed.get("recurrence") or "").strip().lower()
-    if rec not in {"", "daily", "weekdays", "weekly", "monthly"}:
+    if rec == "none" or rec not in {"", "daily", "weekdays", "weekly", "monthly"}:
         rec = ""
     return {
         "entry_type": entry_type,

@@ -1423,6 +1423,71 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(med_sensor["attributes"]["latest_temps"][0]["temp_c"], 38.3)
         self.assertTrue(med_sensor["attributes"]["latest_temps"][0]["is_fever"])
 
+    def test_gemini_response_schema_has_no_empty_enum_values(self) -> None:
+        from app.llm import RESPONSE_SCHEMA
+
+        def _check(node: object, path: str = "root") -> None:
+            if isinstance(node, dict):
+                if "enum" in node:
+                    for val in node["enum"]:
+                        self.assertNotEqual(val, "", f"Empty enum value at {path}")
+                for k, v in node.items():
+                    _check(v, f"{path}.{k}")
+            elif isinstance(node, list):
+                for idx, item in enumerate(node):
+                    _check(item, f"{path}[{idx}]")
+
+        _check(RESPONSE_SCHEMA)
+
+    async def test_gemini_none_enums_normalize_to_empty_strings(self) -> None:
+        gemini_cfg = AppConfig(gemini_api_key="fake-key", gemini_model="gemini-flash-lite-latest")
+        reply = _FakeResponse(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "entry_type": "task",
+                                            "transcript": "Load up car",
+                                            "title": "Load up car",
+                                            "assigned_to_name": None,
+                                            "kid_name": None,
+                                            "med_key": "none",
+                                            "med_name": "",
+                                            "dose": "",
+                                            "temp_c": None,
+                                            "due_date": None,
+                                            "due_time": None,
+                                            "all_day": True,
+                                            "recurrence": "none",
+                                            "notes": "",
+                                            "location": "",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+        parsed = await parse_capture(
+            text="Load up car",
+            audio_base64=None,
+            audio_mime=None,
+            members=[],
+            now_local=datetime(2026, 12, 24, 12, 0, tzinfo=ZoneInfo("Europe/London")),
+            config=gemini_cfg,
+            session=_FakeSession(reply),  # type: ignore[arg-type]
+        )
+        self.assertEqual(parsed["parsed_by"], "gemini")
+        self.assertEqual(parsed["recurrence"], "")
+        self.assertEqual(parsed["med_key"], "")
+
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
