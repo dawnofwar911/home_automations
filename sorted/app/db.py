@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import math
 import re
 import sqlite3
 from datetime import date, datetime, timedelta, timezone
@@ -34,6 +35,64 @@ MEMBER_COLORS = [
     "#059669",  # Emerald
     "#DB2777",  # Pink
 ]
+
+KID_COLORS = [
+    "#0D9488",  # Teal
+    "#D97706",  # Amber
+    "#EC4899",  # Pink
+    "#2563EB",  # Blue
+    "#7C3AED",  # Violet
+    "#059669",  # Emerald
+]
+
+MED_PRESETS: dict[str, dict[str, Any]] = {
+    "calpol": {
+        "key": "calpol",
+        "name": "Calpol (Paracetamol)",
+        "short_name": "Calpol",
+        "min_interval_hours": 4.0,
+        "max_doses_24h": 4,
+        "default_dose": "5ml",
+    },
+    "nurofen": {
+        "key": "nurofen",
+        "name": "Nurofen (Ibuprofen)",
+        "short_name": "Nurofen",
+        "min_interval_hours": 6.0,
+        "max_doses_24h": 3,
+        "default_dose": "2.5ml",
+    },
+    "custom": {
+        "key": "custom",
+        "name": "Other medicine",
+        "short_name": "Other",
+        "min_interval_hours": 4.0,
+        "max_doses_24h": 0,
+        "default_dose": "",
+    },
+}
+
+
+def _normalize_utc_iso(raw: str | None) -> str:
+    if not raw or not str(raw).strip():
+        return utc_now_iso()
+    clean = str(raw).strip()
+    if clean.endswith("Z"):
+        clean = clean[:-1] + "+00:00"
+    dt = datetime.fromisoformat(clean)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _parse_utc_iso(raw: str) -> datetime:
+    clean = raw.strip()
+    if clean.endswith("Z"):
+        clean = clean[:-1] + "+00:00"
+    dt = datetime.fromisoformat(clean)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def utc_now_iso() -> str:
@@ -168,10 +227,50 @@ class Database:
                 FOREIGN KEY (checklist_id) REFERENCES checklists(id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS kids (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                notes TEXT NOT NULL DEFAULT '',
+                color TEXT NOT NULL DEFAULT '#0D9488',
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS med_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kid_id INTEGER NOT NULL,
+                med_key TEXT NOT NULL,
+                med_name TEXT NOT NULL,
+                dose TEXT NOT NULL DEFAULT '',
+                given_at TEXT NOT NULL,
+                min_interval_hours REAL NOT NULL DEFAULT 4.0,
+                max_doses_24h INTEGER NOT NULL DEFAULT 4,
+                given_by INTEGER,
+                notes TEXT NOT NULL DEFAULT '',
+                notify_when_safe INTEGER NOT NULL DEFAULT 0,
+                reminded_next_safe INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (kid_id) REFERENCES kids(id) ON DELETE CASCADE,
+                FOREIGN KEY (given_by) REFERENCES members(id) ON DELETE SET NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS temp_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kid_id INTEGER NOT NULL,
+                temp_c REAL NOT NULL,
+                measured_at TEXT NOT NULL,
+                logged_by INTEGER,
+                notes TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (kid_id) REFERENCES kids(id) ON DELETE CASCADE,
+                FOREIGN KEY (logged_by) REFERENCES members(id) ON DELETE SET NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_tasks_assigned ON tasks(assigned_to, status);
             CREATE INDEX IF NOT EXISTS idx_tasks_due ON tasks(due_at);
             CREATE INDEX IF NOT EXISTS idx_notifications_created ON notification_log(created_at DESC);
             CREATE INDEX IF NOT EXISTS idx_checklist_items_list ON checklist_items(checklist_id, position, id);
+            CREATE INDEX IF NOT EXISTS idx_med_logs_kid_given ON med_logs(kid_id, given_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_temp_logs_kid_measured ON temp_logs(kid_id, measured_at DESC);
             """
         )
         # Migrate existing DBs missing proposed_by / recurrence columns
@@ -1191,6 +1290,462 @@ class Database:
         else:
             self._conn.commit()
         return True
+
+    # ------------------------------------------------------------------
+    # Kids, Medicine & Fever Tracker
+    # ------------------------------------------------------------------
+    def _row_to_kid(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "name": row["name"],
+            "notes": row["notes"],
+            "color": row["color"],
+            "created_at": row["created_at"],
+        }
+
+    def list_kids(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute("SELECT * FROM kids ORDER BY id ASC").fetchall()
+        return [self._row_to_kid(r) for r in rows]
+
+    def get_kid(self, kid_id: int) -> dict[str, Any] | None:
+        row = self._conn.execute("SELECT * FROM kids WHERE id = ?", (kid_id,)).fetchone()
+        return self._row_to_kid(row) if row else None
+
+    def find_kid_by_name(self, name: str | None) -> dict[str, Any] | None:
+        if not name or not name.strip():
+            return None
+        target = name.strip().lower()
+        kids = self.list_kids()
+        for kid in kids:
+            if kid["name"].strip().lower() == target:
+                return kid
+        for kid in kids:
+            first = kid["name"].strip().split()[0].lower()
+            if first == target or target in kid["name"].strip().lower():
+                return kid
+        return None
+
+    def create_kid(
+        self,
+        name: str,
+        *,
+        notes: str = "",
+        color: str | None = None,
+    ) -> dict[str, Any]:
+        clean_name = name.strip()
+        if not clean_name:
+            raise ValueError("Child name cannot be empty.")
+        if not color:
+            existing = len(self.list_kids())
+            color = KID_COLORS[existing % len(KID_COLORS)]
+        now = utc_now_iso()
+        cur = self._conn.execute(
+            "INSERT INTO kids (name, notes, color, created_at) VALUES (?, ?, ?, ?)",
+            (clean_name, (notes or "").strip(), color.strip(), now),
+        )
+        self._conn.commit()
+        kid = self.get_kid(int(cur.lastrowid))
+        assert kid is not None
+        return kid
+
+    def update_kid(self, kid_id: int, fields: dict[str, Any]) -> dict[str, Any] | None:
+        existing = self.get_kid(kid_id)
+        if not existing:
+            return None
+        updates: list[str] = []
+        params: list[Any] = []
+        if "name" in fields:
+            clean_name = str(fields["name"] or "").strip()
+            if not clean_name:
+                raise ValueError("Child name cannot be empty.")
+            updates.append("name = ?")
+            params.append(clean_name)
+        if "notes" in fields:
+            updates.append("notes = ?")
+            params.append(str(fields["notes"] or "").strip())
+        if "color" in fields and fields["color"]:
+            updates.append("color = ?")
+            params.append(str(fields["color"]).strip())
+        if not updates:
+            return existing
+        params.append(kid_id)
+        self._conn.execute(
+            f"UPDATE kids SET {', '.join(updates)} WHERE id = ?",
+            params,
+        )
+        self._conn.commit()
+        return self.get_kid(kid_id)
+
+    def delete_kid(self, kid_id: int) -> bool:
+        cur = self._conn.execute("DELETE FROM kids WHERE id = ?", (kid_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def _row_to_med_log(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "kid_id": int(row["kid_id"]),
+            "kid_name": row["kid_name"],
+            "med_key": row["med_key"],
+            "med_name": row["med_name"],
+            "dose": row["dose"],
+            "given_at": row["given_at"],
+            "min_interval_hours": float(row["min_interval_hours"]),
+            "max_doses_24h": int(row["max_doses_24h"]),
+            "given_by": int(row["given_by"]) if row["given_by"] is not None else None,
+            "given_by_name": row["given_by_name"] or "",
+            "notes": row["notes"],
+            "notify_when_safe": bool(row["notify_when_safe"]),
+            "reminded_next_safe": bool(row["reminded_next_safe"]),
+            "created_at": row["created_at"],
+        }
+
+    def _row_to_temp_log(self, row: sqlite3.Row) -> dict[str, Any]:
+        temp_c = round(float(row["temp_c"]), 1)
+        return {
+            "id": int(row["id"]),
+            "kid_id": int(row["kid_id"]),
+            "kid_name": row["kid_name"],
+            "temp_c": temp_c,
+            "is_fever": temp_c >= 38.0,
+            "measured_at": row["measured_at"],
+            "logged_by": int(row["logged_by"]) if row["logged_by"] is not None else None,
+            "logged_by_name": row["logged_by_name"] or "",
+            "notes": row["notes"],
+            "created_at": row["created_at"],
+        }
+
+    def log_med_dose(
+        self,
+        *,
+        kid_id: int,
+        med_key: str,
+        med_name: str = "",
+        dose: str = "",
+        given_at: str | None = None,
+        min_interval_hours: float | None = None,
+        max_doses_24h: int | None = None,
+        given_by: int | None = None,
+        notes: str = "",
+        notify_when_safe: bool = False,
+    ) -> dict[str, Any]:
+        if not self.get_kid(int(kid_id)):
+            raise ValueError("Child not found.")
+
+        key = (med_key or "custom").strip().lower()
+        if key not in MED_PRESETS:
+            key = "custom"
+        preset = MED_PRESETS[key]
+
+        clean_name = (med_name or "").strip()
+        if not clean_name:
+            if key == "custom":
+                raise ValueError("Enter a medicine name.")
+            clean_name = preset["name"]
+
+        if min_interval_hours is None or str(min_interval_hours).strip() == "":
+            interval = float(preset["min_interval_hours"])
+        else:
+            interval = float(min_interval_hours)
+        if interval < 0.5 or interval > 72:
+            raise ValueError("Interval must be between 0.5 and 72 hours.")
+
+        if max_doses_24h is None or str(max_doses_24h).strip() == "":
+            max_24h = int(preset["max_doses_24h"])
+        else:
+            max_24h = int(max_doses_24h)
+        if max_24h < 0 or max_24h > 24:
+            raise ValueError("Max doses in 24h must be between 0 and 24.")
+
+        try:
+            given_utc = _normalize_utc_iso(given_at)
+        except ValueError:
+            raise ValueError("Invalid date/time for dose.")
+
+        now = utc_now_iso()
+        cur = self._conn.execute(
+            """
+            INSERT INTO med_logs (
+                kid_id, med_key, med_name, dose, given_at, min_interval_hours,
+                max_doses_24h, given_by, notes, notify_when_safe, reminded_next_safe, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                int(kid_id),
+                key,
+                clean_name,
+                (dose or "").strip(),
+                given_utc,
+                interval,
+                max_24h,
+                int(given_by) if given_by is not None else None,
+                (notes or "").strip(),
+                1 if notify_when_safe else 0,
+                now,
+            ),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            """
+            SELECT ml.*, k.name AS kid_name, m.name AS given_by_name
+            FROM med_logs ml
+            JOIN kids k ON k.id = ml.kid_id
+            LEFT JOIN members m ON m.id = ml.given_by
+            WHERE ml.id = ?
+            """,
+            (int(cur.lastrowid),),
+        ).fetchone()
+        assert row is not None
+        return self._row_to_med_log(row)
+
+    def delete_med_log(self, log_id: int) -> bool:
+        cur = self._conn.execute("DELETE FROM med_logs WHERE id = ?", (log_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def mark_med_reminded(self, log_id: int) -> None:
+        self._conn.execute(
+            "UPDATE med_logs SET reminded_next_safe = 1 WHERE id = ?", (log_id,)
+        )
+        self._conn.commit()
+
+    def log_temp(
+        self,
+        *,
+        kid_id: int,
+        temp_c: float,
+        measured_at: str | None = None,
+        logged_by: int | None = None,
+        notes: str = "",
+    ) -> dict[str, Any]:
+        if not self.get_kid(int(kid_id)):
+            raise ValueError("Child not found.")
+        try:
+            value = round(float(temp_c), 1)
+        except (TypeError, ValueError):
+            raise ValueError("Enter a valid temperature in °C.")
+        if value < 34.0 or value > 43.0:
+            raise ValueError("Temperature must be between 34.0°C and 43.0°C.")
+        try:
+            measured_utc = _normalize_utc_iso(measured_at)
+        except ValueError:
+            raise ValueError("Invalid date/time for temperature.")
+
+        now = utc_now_iso()
+        cur = self._conn.execute(
+            """
+            INSERT INTO temp_logs (kid_id, temp_c, measured_at, logged_by, notes, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                int(kid_id),
+                value,
+                measured_utc,
+                int(logged_by) if logged_by is not None else None,
+                (notes or "").strip(),
+                now,
+            ),
+        )
+        self._conn.commit()
+        row = self._conn.execute(
+            """
+            SELECT tl.*, k.name AS kid_name, m.name AS logged_by_name
+            FROM temp_logs tl
+            JOIN kids k ON k.id = tl.kid_id
+            LEFT JOIN members m ON m.id = tl.logged_by
+            WHERE tl.id = ?
+            """,
+            (int(cur.lastrowid),),
+        ).fetchone()
+        assert row is not None
+        return self._row_to_temp_log(row)
+
+    def delete_temp_log(self, log_id: int) -> bool:
+        cur = self._conn.execute("DELETE FROM temp_logs WHERE id = ?", (log_id,))
+        self._conn.commit()
+        return cur.rowcount > 0
+
+    def get_meds_state(self, now_utc: datetime | None = None) -> dict[str, Any]:
+        if now_utc is None:
+            ref_utc = datetime.now(timezone.utc)
+        elif now_utc.tzinfo is None:
+            ref_utc = now_utc.replace(tzinfo=timezone.utc)
+        else:
+            ref_utc = now_utc.astimezone(timezone.utc)
+
+        window_start = ref_utc - timedelta(hours=24)
+        window_end = ref_utc + timedelta(minutes=5)
+
+        kids = self.list_kids()
+        med_rows = self._conn.execute(
+            """
+            SELECT ml.*, k.name AS kid_name, m.name AS given_by_name
+            FROM med_logs ml
+            JOIN kids k ON k.id = ml.kid_id
+            LEFT JOIN members m ON m.id = ml.given_by
+            ORDER BY ml.given_at DESC, ml.id DESC
+            """
+        ).fetchall()
+        temp_rows = self._conn.execute(
+            """
+            SELECT tl.*, k.name AS kid_name, m.name AS logged_by_name
+            FROM temp_logs tl
+            JOIN kids k ON k.id = tl.kid_id
+            LEFT JOIN members m ON m.id = tl.logged_by
+            ORDER BY tl.measured_at DESC, tl.id DESC
+            """
+        ).fetchall()
+
+        meds_by_kid: dict[int, list[dict[str, Any]]] = {}
+        for r in med_rows:
+            entry = self._row_to_med_log(r)
+            meds_by_kid.setdefault(entry["kid_id"], []).append(entry)
+
+        temps_by_kid: dict[int, list[dict[str, Any]]] = {}
+        for r in temp_rows:
+            entry = self._row_to_temp_log(r)
+            temps_by_kid.setdefault(entry["kid_id"], []).append(entry)
+
+        active_cooldown_count = 0
+        kid_states: list[dict[str, Any]] = []
+
+        for kid in kids:
+            kid_meds = meds_by_kid.get(kid["id"], [])
+            kid_temps = temps_by_kid.get(kid["id"], [])
+
+            # Group rolling 24h doses by (med_key, med_name_lower for custom)
+            groups: dict[str, list[tuple[datetime, dict[str, Any]]]] = {
+                "calpol": [],
+                "nurofen": [],
+            }
+            group_meta: dict[str, dict[str, Any]] = {
+                "calpol": dict(MED_PRESETS["calpol"]),
+                "nurofen": dict(MED_PRESETS["nurofen"]),
+            }
+
+            for log in kid_meds:
+                try:
+                    given_dt = _parse_utc_iso(log["given_at"])
+                except ValueError:
+                    continue
+                if window_start < given_dt <= window_end:
+                    if log["med_key"] in ("calpol", "nurofen"):
+                        gkey = log["med_key"]
+                    else:
+                        gkey = f"custom:{log['med_name'].strip().lower()}"
+                        if gkey not in groups:
+                            groups[gkey] = []
+                            group_meta[gkey] = {
+                                "key": "custom",
+                                "name": log["med_name"],
+                                "short_name": log["med_name"],
+                                "min_interval_hours": log["min_interval_hours"],
+                                "max_doses_24h": log["max_doses_24h"],
+                                "default_dose": log["dose"],
+                            }
+                    groups[gkey].append((given_dt, log))
+
+            statuses: list[dict[str, Any]] = []
+            for gkey, items in groups.items():
+                meta = group_meta[gkey]
+                items.sort(key=lambda pair: (pair[0], pair[1]["id"]), reverse=True)
+                doses_24h = len(items)
+                if doses_24h > 0:
+                    last_dt, last_dose = items[0]
+                    oldest_dt, _ = items[-1]
+                    max_24h = int(last_dose["max_doses_24h"])
+                    interval_hours = float(last_dose["min_interval_hours"])
+                    interval_safe_at = last_dt + timedelta(hours=interval_hours)
+                    cap_reached = max_24h > 0 and doses_24h >= max_24h
+                    cap_safe_at = oldest_dt + timedelta(hours=24) if cap_reached else None
+                    next_safe_dt = (
+                        max(interval_safe_at, cap_safe_at) if cap_safe_at else interval_safe_at
+                    )
+                    is_safe_now = (next_safe_dt <= ref_utc) and not cap_reached
+                    minutes_until_safe = (
+                        0
+                        if is_safe_now
+                        else max(1, math.ceil((next_safe_dt - ref_utc).total_seconds() / 60))
+                    )
+                    next_safe_iso = next_safe_dt.replace(microsecond=0).isoformat()
+                else:
+                    last_dose = None
+                    max_24h = int(meta["max_doses_24h"])
+                    interval_hours = float(meta["min_interval_hours"])
+                    cap_reached = False
+                    is_safe_now = True
+                    minutes_until_safe = 0
+                    next_safe_iso = None
+
+                if last_dose is not None and not is_safe_now:
+                    active_cooldown_count += 1
+
+                statuses.append(
+                    {
+                        "med_key": meta["key"],
+                        "med_name": last_dose["med_name"] if last_dose else meta["name"],
+                        "short_name": (
+                            meta["short_name"]
+                            if meta["key"] in ("calpol", "nurofen")
+                            else (last_dose["med_name"] if last_dose else meta["name"])
+                        ),
+                        "min_interval_hours": interval_hours,
+                        "max_doses_24h": max_24h,
+                        "doses_24h": doses_24h,
+                        "last_dose": last_dose,
+                        "next_safe_at": next_safe_iso,
+                        "is_safe_now": is_safe_now,
+                        "cap_reached": cap_reached,
+                        "minutes_until_safe": minutes_until_safe,
+                    }
+                )
+
+            kid_states.append(
+                {
+                    **kid,
+                    "statuses": statuses,
+                    "latest_temp": kid_temps[0] if kid_temps else None,
+                    "recent_meds": kid_meds[:12],
+                    "recent_temps": kid_temps[:12],
+                }
+            )
+
+        return {
+            "presets": list(MED_PRESETS.values()),
+            "kids": kid_states,
+            "active_cooldown_count": active_cooldown_count,
+        }
+
+    def list_due_med_reminders(self, now_utc: datetime | None = None) -> list[dict[str, Any]]:
+        if now_utc is None:
+            ref_utc = datetime.now(timezone.utc)
+        elif now_utc.tzinfo is None:
+            ref_utc = now_utc.replace(tzinfo=timezone.utc)
+        else:
+            ref_utc = now_utc.astimezone(timezone.utc)
+
+        state = self.get_meds_state(ref_utc)
+        due: list[dict[str, Any]] = []
+        for kid in state["kids"]:
+            for status in kid["statuses"]:
+                last_dose = status["last_dose"]
+                if not last_dose:
+                    continue
+                if not last_dose["notify_when_safe"] or last_dose["reminded_next_safe"]:
+                    continue
+                if not status["is_safe_now"] or not status["next_safe_at"]:
+                    continue
+                next_safe_dt = _parse_utc_iso(status["next_safe_at"])
+                if ref_utc - next_safe_dt <= timedelta(hours=12):
+                    due.append(
+                        {
+                            "log_id": int(last_dose["id"]),
+                            "kid": kid,
+                            "status": status,
+                            "last_dose": last_dose,
+                        }
+                    )
+        return due
 
     # ------------------------------------------------------------------
     # Dev seed data

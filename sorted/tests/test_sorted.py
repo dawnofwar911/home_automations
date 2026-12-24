@@ -6,7 +6,7 @@ import json
 import re
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -17,7 +17,7 @@ from app.config import AppConfig
 from app.db import Database
 from app.ha_client import HAClient
 from app.llm import parse_capture
-from app.reminders import check_and_send_reminders
+from app.reminders import check_and_send_med_reminders, check_and_send_reminders
 from app.server import STATIC_DIR, create_app
 
 
@@ -1137,6 +1137,291 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(emma_sensor["state"], 1)
         alex_sensor = next(v for k, v in by_url.items() if k.endswith("/states/sensor.sorted_alex_daniels_tasks"))
         self.assertEqual(alex_sensor["state"], 1)
+        meds_sensor = next(v for k, v in by_url.items() if k.endswith("/states/sensor.sorted_next_med_dose"))
+        self.assertEqual(meds_sensor["state"], "No recent doses")
+        self.assertEqual(meds_sensor["attributes"]["active_cooldown_count"], 0)
+
+    async def test_kids_meds_cooldowns_cap_and_partner_notifications(self) -> None:
+        alex, sam = self._seed_two_parents()
+
+        # 1. Create a child via REST API
+        kid_resp = await self.client.post(
+            "/api/kids",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"name": "Leo", "notes": "12kg"},
+        )
+        self.assertEqual(kid_resp.status, 201)
+        kid = (await kid_resp.json())["kid"]
+
+        # 2. Log a Calpol dose now -> Sam gets notified, Alex does not
+        med_resp = await self.client.post(
+            "/api/meds",
+            headers={"X-Remote-User-Name": "alex"},
+            json={
+                "kid_id": kid["id"],
+                "med_key": "calpol",
+                "dose": "5ml",
+                "notify_when_safe": True,
+            },
+        )
+        self.assertEqual(med_resp.status, 201)
+        meds_state = (await med_resp.json())["meds"]
+        self.assertEqual(meds_state["active_cooldown_count"], 1)
+        leo_state = meds_state["kids"][0]
+        calpol_st = next(s for s in leo_state["statuses"] if s["med_key"] == "calpol")
+        nurofen_st = next(s for s in leo_state["statuses"] if s["med_key"] == "nurofen")
+        self.assertFalse(calpol_st["is_safe_now"])
+        self.assertEqual(calpol_st["doses_24h"], 1)
+        self.assertTrue(nurofen_st["is_safe_now"])
+
+        notifs = (await (await self.client.get("/api/notifications")).json())["notifications"]
+        med_notif = next(n for n in notifs if n["kind"] == "med_logged")
+        self.assertEqual(med_notif["member_id"], sam["id"])
+        self.assertIn("Calpol", med_notif["title"])
+        self.assertIn("5ml", med_notif["message"])
+        self.assertNotEqual(alex["id"], sam["id"])
+
+        # 3. Verify 4/4 rolling 24h cap and 6h Nurofen interval directly on DB
+        db = Database(self.db_path)
+        try:
+            base = datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc)
+            kid2 = db.create_kid("Mia")
+            for hrs_ago in (16, 12, 8, 5):
+                db.log_med_dose(
+                    kid_id=kid2["id"],
+                    med_key="calpol",
+                    dose="5ml",
+                    given_at=(base - timedelta(hours=hrs_ago)).isoformat(),
+                )
+            # Nurofen given 3 hours ago -> still waiting (6h interval)
+            db.log_med_dose(
+                kid_id=kid2["id"],
+                med_key="nurofen",
+                dose="2.5ml",
+                given_at=(base - timedelta(hours=3)).isoformat(),
+            )
+            state = db.get_meds_state(base)
+            mia = next(k for k in state["kids"] if k["id"] == kid2["id"])
+            mia_calpol = next(s for s in mia["statuses"] if s["med_key"] == "calpol")
+            mia_nurofen = next(s for s in mia["statuses"] if s["med_key"] == "nurofen")
+            # Last Calpol was 5h ago (>4h interval) BUT 4/4 doses in 24h -> cap reached until oldest (16h ago) + 24h = +8h
+            self.assertTrue(mia_calpol["cap_reached"])
+            self.assertFalse(mia_calpol["is_safe_now"])
+            self.assertEqual(mia_calpol["doses_24h"], 4)
+            self.assertEqual(mia_calpol["minutes_until_safe"], 8 * 60)
+            self.assertFalse(mia_nurofen["is_safe_now"])
+            self.assertEqual(mia_nurofen["minutes_until_safe"], 3 * 60)
+
+            # 1 minute after oldest rolls off (8h + 1m later), Calpol becomes safe again
+            later = base + timedelta(hours=8, minutes=1)
+            mia_later = next(k for k in db.get_meds_state(later)["kids"] if k["id"] == kid2["id"])
+            mia_calpol_later = next(s for s in mia_later["statuses"] if s["med_key"] == "calpol")
+            self.assertFalse(mia_calpol_later["cap_reached"])
+            self.assertTrue(mia_calpol_later["is_safe_now"])
+            self.assertEqual(mia_calpol_later["doses_24h"], 3)
+        finally:
+            db.close()
+
+        # 4. Verify delete endpoint works
+        med_id = (await med_resp.json())["med_log"]["id"]
+        self.assertEqual((await self.client.delete(f"/api/meds/{med_id}")).status, 200)
+
+    async def test_temp_logging_fever_alert_and_med_reminder_dedupe(self) -> None:
+        alex, sam = self._seed_two_parents()
+        kid_resp = await self.client.post("/api/kids", json={"name": "Leo"})
+        kid = (await kid_resp.json())["kid"]
+
+        # Normal temp (37.2°C) does NOT alert partner
+        t_normal = await self.client.post(
+            "/api/temps",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"kid_id": kid["id"], "temp_c": 37.2},
+        )
+        self.assertEqual(t_normal.status, 201)
+        self.assertFalse((await t_normal.json())["temp_log"]["is_fever"])
+        notifs = (await (await self.client.get("/api/notifications")).json())["notifications"]
+        self.assertFalse(any(n["kind"] == "temp_alert" for n in notifs))
+
+        # Fever (38.6°C) DOES alert the other parent (Sam)
+        t_fever = await self.client.post(
+            "/api/temps",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"kid_id": kid["id"], "temp_c": 38.6, "notes": "Before bedtime"},
+        )
+        self.assertEqual(t_fever.status, 201)
+        self.assertTrue((await t_fever.json())["temp_log"]["is_fever"])
+        notifs = (await (await self.client.get("/api/notifications")).json())["notifications"]
+        alerts = [n for n in notifs if n["kind"] == "temp_alert"]
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["member_id"], sam["id"])
+        self.assertIn("38.6", alerts[0]["title"])
+        self.assertNotEqual(alex["id"], sam["id"])
+
+        # Reminder loop fires once when next dose is safe and ignores superseded doses
+        db = Database(self.db_path)
+        try:
+            t0 = datetime(2026, 12, 24, 9, 0, tzinfo=ZoneInfo("Europe/London"))
+            db.log_med_dose(
+                kid_id=kid["id"],
+                med_key="calpol",
+                dose="5ml",
+                given_at=t0.astimezone(timezone.utc).isoformat(),
+                notify_when_safe=True,
+            )
+            ha = HAClient(self.config)
+            # Superseded older dose -> latest dose still waiting at t0 + 2h
+            sent_early = await check_and_send_med_reminders(db, ha, t0 + timedelta(hours=2))
+            self.assertEqual(sent_early, 0)
+            # At t0 + 4h 1m -> fires once for both parents
+            sent_due = await check_and_send_med_reminders(db, ha, t0 + timedelta(hours=4, minutes=1))
+            self.assertEqual(sent_due, 1)
+            # Repeating immediately does NOT resend
+            sent_dup = await check_and_send_med_reminders(db, ha, t0 + timedelta(hours=4, minutes=2))
+            self.assertEqual(sent_dup, 0)
+            safe_notifs = [n for n in db.list_notifications() if n["kind"] == "med_safe"]
+            self.assertEqual(len(safe_notifs), 2)
+        finally:
+            db.close()
+
+    async def test_parse_med_and_temp_vs_buy_calpol_task(self) -> None:
+        self._seed_two_parents()
+        kid_resp = await self.client.post("/api/kids", json={"name": "Leo"})
+        kid = (await kid_resp.json())["kid"]
+
+        # "Gave Leo 5ml Calpol at 9:15" -> med
+        med_parsed = await (
+            await self.client.post(
+                "/api/parse",
+                headers={"X-Remote-User-Name": "alex"},
+                json={"text": "Gave Leo 5ml Calpol at 9:15"},
+            )
+        ).json()
+        self.assertEqual(med_parsed["entry_type"], "med")
+        self.assertEqual(med_parsed["kid_id"], kid["id"])
+        self.assertEqual(med_parsed["med_key"], "calpol")
+        self.assertEqual(med_parsed["dose"], "5ml")
+        self.assertTrue(med_parsed["due_at"].endswith("T09:15"))
+
+        # "Leo temp 38.4" -> temp
+        temp_parsed = await (
+            await self.client.post(
+                "/api/parse",
+                headers={"X-Remote-User-Name": "alex"},
+                json={"text": "Leo temp 38.4"},
+            )
+        ).json()
+        self.assertEqual(temp_parsed["entry_type"], "temp")
+        self.assertEqual(temp_parsed["kid_id"], kid["id"])
+        self.assertAlmostEqual(temp_parsed["temp_c"], 38.4)
+
+        # "Buy Calpol from Boots tomorrow for Sam" -> stays a TASK!
+        task_parsed = await (
+            await self.client.post(
+                "/api/parse",
+                headers={"X-Remote-User-Name": "alex"},
+                json={"text": "Buy Calpol from Boots tomorrow for Sam"},
+            )
+        ).json()
+        self.assertEqual(task_parsed["entry_type"], "task")
+        self.assertEqual(task_parsed["assigned_to_name"], "Sam")
+
+        # Mocked Gemini med response
+        gemini_cfg = AppConfig(gemini_api_key="fake-key", gemini_model="gemini-flash-lite-latest")
+        med_reply = _FakeResponse(
+            200,
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "entry_type": "med",
+                                            "transcript": "Gave Leo 2.5ml Nurofen at 10:30",
+                                            "title": "",
+                                            "assigned_to_name": None,
+                                            "kid_name": "Leo",
+                                            "med_key": "nurofen",
+                                            "med_name": "Nurofen (Ibuprofen)",
+                                            "dose": "2.5ml",
+                                            "temp_c": None,
+                                            "due_date": "2026-12-24",
+                                            "due_time": "10:30",
+                                            "all_day": False,
+                                            "recurrence": "",
+                                            "notes": "",
+                                            "location": "",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        )
+        parsed_g = await parse_capture(
+            text="Gave Leo 2.5ml Nurofen at 10:30",
+            audio_base64=None,
+            audio_mime=None,
+            members=[],
+            kids=[kid],
+            now_local=datetime(2026, 12, 24, 11, 0, tzinfo=ZoneInfo("Europe/London")),
+            config=gemini_cfg,
+            session=_FakeSession(med_reply),  # type: ignore[arg-type]
+        )
+        self.assertEqual(parsed_g["entry_type"], "med")
+        self.assertEqual(parsed_g["kid_id"], kid["id"])
+        self.assertEqual(parsed_g["med_key"], "nurofen")
+        self.assertEqual(parsed_g["dose"], "2.5ml")
+        self.assertEqual(parsed_g["due_at"], "2026-12-24T10:30")
+
+    async def test_ha_sensor_sync_reports_active_med_cooldown(self) -> None:
+        class _MockResp:
+            status = 200
+
+            async def __aenter__(self) -> _MockResp:
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+        class _MockSession:
+            def __init__(self) -> None:
+                self.posts: list[tuple[str, dict]] = []
+
+            def post(self, url: str, headers: dict, json: dict, timeout: object = None) -> _MockResp:
+                self.posts.append((url, json))
+                return _MockResp()
+
+        db = Database(self.db_path)
+        try:
+            leo = db.create_kid("Leo")
+            now_local = datetime(2026, 12, 24, 10, 0, tzinfo=ZoneInfo("Europe/London"))
+            db.log_med_dose(
+                kid_id=leo["id"],
+                med_key="calpol",
+                dose="5ml",
+                given_at=(now_local - timedelta(hours=1)).astimezone(timezone.utc).isoformat(),
+            )
+            db.log_temp(
+                kid_id=leo["id"],
+                temp_c=38.3,
+                measured_at=now_local.astimezone(timezone.utc).isoformat(),
+            )
+            mock_session = _MockSession()
+            ha = HAClient(AppConfig(supervisor_token="fake-token"), session=mock_session)  # type: ignore[arg-type]
+            await ha.sync_ha_sensors(db, now_local)
+        finally:
+            db.close()
+
+        by_url = {url: body for url, body in mock_session.posts}
+        med_sensor = next(v for k, v in by_url.items() if k.endswith("/states/sensor.sorted_next_med_dose"))
+        self.assertEqual(med_sensor["state"], "13:00")
+        self.assertEqual(med_sensor["attributes"]["active_cooldown_count"], 1)
+        self.assertEqual(med_sensor["attributes"]["latest_temps"][0]["temp_c"], 38.3)
+        self.assertTrue(med_sensor["attributes"]["latest_temps"][0]["is_fever"])
 
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")

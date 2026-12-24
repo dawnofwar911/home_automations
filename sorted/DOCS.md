@@ -65,6 +65,29 @@ mode: queued
 
 Now say or type something like *"Sort ask Emma to pick up milk tomorrow at 5"* in HA Assist — Sorted parses it (using Gemini if configured), creates/hands off the task, and sends you a confirmation notification.
 
+## Kids' Medicine & Fever Tracker
+
+Open the **Meds** tab inside Sorted to add your children and log:
+- **Calpol (Paracetamol):** 4-hour minimum interval, 4 doses per rolling 24h.
+- **Nurofen (Ibuprofen):** 6-hour minimum interval, 3 doses per rolling 24h.
+- **Other medicine:** custom name, minimum interval, and optional 24h cap.
+- **Temperatures (°C):** readings of `38.0°C` or higher automatically notify the other parent.
+
+Logging a dose sends a quiet push update to the other parent showing the time given and the next safe time. You can also tick **Push alert when next dose is safe** to receive a reminder once the cooldown clears.
+
+> **Guidance only:** Sorted helps track timings and counts — always follow the medicine label and NHS guidance for your child's age and weight.
+
+You can also dictate doses or temperatures straight into the quick capture box (e.g. *"Gave Leo 5ml Calpol at 9:15"* or *"Leo temp 38.4"*); Sorted opens the prefilled Meds form for you to confirm before saving. Buying reminders like *"Buy Calpol from Boots"* stay normal tasks.
+
+## Home Assistant Dashboard Sensors
+
+Sorted automatically publishes summary sensors for dashboards:
+- `sensor.sorted_tasks_today` — open tasks due today or overdue
+- `sensor.sorted_<name>_tasks` — open tasks per parent
+- `sensor.sorted_next_med_dose` — soonest next-safe medicine time, active cooldowns, and latest temperatures
+
+See `DASHBOARD_EXAMPLE.yaml` in this repository for a ready-to-paste Family Dashboard configuration.
+
 ## Data & Backups
 
 All tasks, profiles, and notification logs live in a single SQLite file at `/data/sorted.db`, which is automatically included in your Home Assistant backups (including Nabu Casa cloud backups).

@@ -496,13 +496,18 @@ body {
 
 /* Tabs */
 .tabs {
-  display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
   gap: 4px;
   background: var(--surface-muted);
   padding: 4px;
   border-radius: 14px;
   margin-bottom: 18px;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .tab {
@@ -512,7 +517,7 @@ body {
   font-family: inherit;
   font-size: 0.78rem;
   font-weight: 600;
-  padding: 8px 3px;
+  padding: 8px 10px;
   border-radius: 10px;
   cursor: pointer;
   display: flex;
@@ -520,14 +525,26 @@ body {
   justify-content: center;
   gap: 4px;
   white-space: nowrap;
+  flex: 0 0 auto;
 }
 
-@media (min-width: 480px) {
+@media (min-width: 540px) {
+  .tabs {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    overflow-x: visible;
+  }
   .tab {
+    flex: initial;
     font-size: 0.84rem;
     padding: 9px 6px;
     gap: 5px;
   }
+}
+
+.tab-count.is-alert {
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 /* Checklists */
@@ -674,6 +691,210 @@ body {
   padding: 8px 11px;
   font-size: 0.9rem;
   min-height: 36px;
+}
+
+/* Kids Medicine & Fever Tracker */
+.kid-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.kid-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 1.5px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  cursor: pointer;
+  min-height: 38px;
+  box-shadow: var(--shadow);
+}
+
+.kid-pill.is-active {
+  border-color: var(--pill-color, var(--accent));
+  background: color-mix(in srgb, var(--pill-color, var(--accent)) 14%, var(--surface));
+}
+
+.med-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+
+@media (min-width: 520px) {
+  .med-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.med-status-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--success);
+  border-radius: var(--radius);
+  padding: 13px 14px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.med-status-card.is-wait {
+  border-left-color: var(--warn);
+}
+
+.med-status-card.is-cap {
+  border-left-color: var(--danger);
+}
+
+.med-status-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.med-status-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 700;
+}
+
+.med-status-sub {
+  font-size: 0.8rem;
+  color: var(--text-muted);
+}
+
+.med-status-badge {
+  font-size: 0.72rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.med-status-badge.is-safe {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.med-status-badge.is-wait {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.med-status-badge.is-cap {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.med-dose-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.dose-chip {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.dose-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.med-quick-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.temp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.temp-pill.is-fever {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+  color: var(--danger);
+}
+
+.med-form-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 14px 15px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.med-history-card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.med-history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.88rem;
+}
+
+.med-history-row:last-child {
+  border-bottom: none;
+}
+
+.med-history-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.med-history-meta {
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.med-disclaimer {
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  text-align: center;
+  padding: 4px 8px;
 }
 
 .repeat-chip {

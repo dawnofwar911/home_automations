@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -160,6 +160,43 @@ async def check_and_send_reminders(
     return sent_counts
 
 
+async def check_and_send_med_reminders(
+    db: Database,
+    ha_client: HAClient,
+    now_local: datetime,
+) -> int:
+    """Send push alerts when a child's next safe medicine dose window opens."""
+    due_items = db.list_due_med_reminders(now_local.astimezone(timezone.utc))
+    if not due_items:
+        return 0
+    members = db.list_members()
+    sent = 0
+    for item in due_items:
+        kid = item["kid"]
+        status = item["status"]
+        title = f"{kid['name']}: Next {status['short_name']} dose is now safe"
+        dose_note = status["last_dose"].get("dose") or ""
+        message = (
+            f"Minimum interval passed ({status['doses_24h']}/{status['max_doses_24h']} in 24h)."
+            if status["max_doses_24h"] > 0
+            else "Minimum interval has passed."
+        )
+        if dose_note:
+            message = f"Last dose was {dose_note}. {message}"
+        for member in members:
+            await ha_client.send_reminder(
+                db,
+                member,
+                title,
+                message,
+                kind="med_safe",
+                task_id=None,
+            )
+        db.mark_med_reminded(item["log_id"])
+        sent += 1
+    return sent
+
+
 async def run_reminder_loop(
     db: Database,
     ha_client: HAClient,
@@ -170,8 +207,10 @@ async def run_reminder_loop(
     """Background loop checking reminders every 60 seconds."""
     while not stop_event.is_set():
         try:
-            counts = await check_and_send_reminders(db, ha_client, get_now_local())
-            if on_change is not None and any(counts.values()):
+            now_local = get_now_local()
+            counts = await check_and_send_reminders(db, ha_client, now_local)
+            med_sent = await check_and_send_med_reminders(db, ha_client, now_local)
+            if on_change is not None and (any(counts.values()) or med_sent > 0):
                 on_change()
         except asyncio.CancelledError:
             raise

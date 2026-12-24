@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -72,6 +72,29 @@ def _get_now_local(app: web.Application) -> datetime:
     if tz is not None:
         return datetime.now(tz)
     return datetime.now().astimezone()
+
+
+def _parse_local_or_iso_to_utc(raw: str | None, app: web.Application) -> str | None:
+    if not raw or not str(raw).strip():
+        return None
+    clean = str(raw).strip().replace(" ", "T")
+    if clean.endswith("Z"):
+        clean = clean[:-1] + "+00:00"
+    dt = datetime.fromisoformat(clean)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=_get_now_local(app).tzinfo)
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _format_utc_as_local_hhmm(utc_iso: str | None, app: web.Application) -> str:
+    if not utc_iso:
+        return "now"
+    clean = utc_iso.strip()
+    if clean.endswith("Z"):
+        clean = clean[:-1] + "+00:00"
+    dt = datetime.fromisoformat(clean)
+    local_tz = _get_now_local(app).tzinfo
+    return (dt.astimezone(local_tz) if local_tz else dt.astimezone()).strftime("%H:%M")
 
 
 def _resolve_current_member(
@@ -162,6 +185,7 @@ async def handle_bootstrap(request: web.Request) -> web.Response:
             "members": members,
             "tasks": tasks,
             "checklists": db.list_checklists(),
+            "meds": db.get_meds_state(_get_now_local(app).astimezone(timezone.utc)),
             "notifications": notifications,
             "timezone": app.get(TZ_KEY, ""),
             "gemini_configured": bool(config.gemini_api_key),
@@ -514,6 +538,7 @@ async def handle_parse(request: web.Request) -> web.Response:
             config=config,
             session=session,
             current_member_name=current["name"] if current else None,
+            kids=db.list_kids(),
         )
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
@@ -855,6 +880,189 @@ async def handle_delete_checklist_item(request: web.Request) -> web.Response:
 
 
 # ------------------------------------------------------------------
+# Kids, Medicine & Fever Tracker Routes
+# ------------------------------------------------------------------
+async def handle_get_meds(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    now_utc = _get_now_local(request.app).astimezone(timezone.utc)
+    return web.json_response({"meds": db.get_meds_state(now_utc)})
+
+
+async def handle_create_kid(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    body = await _json_body(request)
+    try:
+        kid = db.create_kid(
+            str(body.get("name") or ""),
+            notes=str(body.get("notes") or ""),
+            color=body.get("color"),
+        )
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    actor = _resolve_current_member(request, db, db.list_members())
+    activity_logger.info(
+        "[%s] added child #%s '%s'",
+        _actor_label(actor, request),
+        kid["id"],
+        kid["name"],
+    )
+    broadcast_change(request.app, "kid_created")
+    return web.json_response({"kid": kid}, status=201)
+
+
+async def handle_update_kid(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    kid_id = int(request.match_info["id"])
+    body = await _json_body(request)
+    try:
+        kid = db.update_kid(kid_id, body)
+    except ValueError as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+    if not kid:
+        return web.json_response({"error": "Child not found."}, status=404)
+    broadcast_change(request.app, "kid_updated")
+    return web.json_response({"kid": kid})
+
+
+async def handle_delete_kid(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    kid_id = int(request.match_info["id"])
+    if not db.delete_kid(kid_id):
+        return web.json_response({"error": "Child not found."}, status=404)
+    actor = _resolve_current_member(request, db, db.list_members())
+    activity_logger.info(
+        "[%s] deleted child #%s",
+        _actor_label(actor, request),
+        kid_id,
+    )
+    broadcast_change(request.app, "kid_deleted")
+    return web.json_response({"deleted": True})
+
+
+async def handle_log_med(request: web.Request) -> web.Response:
+    app = request.app
+    db = app[DB_KEY]
+    ha = app[HA_KEY]
+    body = await _json_body(request)
+    members = db.list_members()
+    actor = _resolve_current_member(request, db, members)
+
+    try:
+        kid_id = int(body.get("kid_id") or 0)
+        given_utc = _parse_local_or_iso_to_utc(body.get("given_at"), app)
+        med_log = db.log_med_dose(
+            kid_id=kid_id,
+            med_key=str(body.get("med_key") or "custom"),
+            med_name=str(body.get("med_name") or ""),
+            dose=str(body.get("dose") or ""),
+            given_at=given_utc,
+            min_interval_hours=body.get("min_interval_hours"),
+            max_doses_24h=body.get("max_doses_24h"),
+            given_by=actor["id"] if actor else None,
+            notes=str(body.get("notes") or ""),
+            notify_when_safe=bool(body.get("notify_when_safe", False)),
+        )
+    except (TypeError, ValueError) as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+
+    now_utc = _get_now_local(app).astimezone(timezone.utc)
+    meds_state = db.get_meds_state(now_utc)
+    kid_state = next((k for k in meds_state["kids"] if k["id"] == med_log["kid_id"]), None)
+    next_safe_hhmm = "now"
+    if kid_state:
+        status = next(
+            (
+                s
+                for s in kid_state["statuses"]
+                if s["last_dose"] and s["last_dose"]["id"] == med_log["id"]
+            ),
+            None,
+        )
+        if status and status.get("next_safe_at"):
+            next_safe_hhmm = _format_utc_as_local_hhmm(status["next_safe_at"], app)
+    given_hhmm = _format_utc_as_local_hhmm(med_log["given_at"], app)
+
+    activity_logger.info(
+        "[%s] logged med #%s for %s: %s %s at %s (next safe=%s)",
+        _actor_label(actor, request),
+        med_log["id"],
+        med_log["kid_name"],
+        med_log["med_name"],
+        med_log["dose"] or "-",
+        given_hhmm,
+        next_safe_hhmm,
+    )
+
+    kid = db.get_kid(med_log["kid_id"])
+    if actor and kid:
+        await ha.send_med_logged(
+            db, kid, med_log, actor, members, given_hhmm, next_safe_hhmm
+        )
+
+    broadcast_change(app, "med_logged")
+    return web.json_response({"med_log": med_log, "meds": meds_state}, status=201)
+
+
+async def handle_delete_med(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    log_id = int(request.match_info["id"])
+    if not db.delete_med_log(log_id):
+        return web.json_response({"error": "Medicine entry not found."}, status=404)
+    broadcast_change(request.app, "med_deleted")
+    return web.json_response({"deleted": True})
+
+
+async def handle_log_temp(request: web.Request) -> web.Response:
+    app = request.app
+    db = app[DB_KEY]
+    ha = app[HA_KEY]
+    body = await _json_body(request)
+    members = db.list_members()
+    actor = _resolve_current_member(request, db, members)
+
+    try:
+        kid_id = int(body.get("kid_id") or 0)
+        measured_utc = _parse_local_or_iso_to_utc(body.get("measured_at"), app)
+        temp_log = db.log_temp(
+            kid_id=kid_id,
+            temp_c=body.get("temp_c"),  # type: ignore[arg-type]
+            measured_at=measured_utc,
+            logged_by=actor["id"] if actor else None,
+            notes=str(body.get("notes") or ""),
+        )
+    except (TypeError, ValueError) as exc:
+        return web.json_response({"error": str(exc)}, status=400)
+
+    measured_hhmm = _format_utc_as_local_hhmm(temp_log["measured_at"], app)
+    activity_logger.info(
+        "[%s] logged temp #%s for %s: %.1f°C at %s",
+        _actor_label(actor, request),
+        temp_log["id"],
+        temp_log["kid_name"],
+        temp_log["temp_c"],
+        measured_hhmm,
+    )
+
+    kid = db.get_kid(temp_log["kid_id"])
+    if actor and kid and temp_log["is_fever"]:
+        await ha.send_fever_alert(db, kid, temp_log, actor, members, measured_hhmm)
+
+    now_utc = _get_now_local(app).astimezone(timezone.utc)
+    meds_state = db.get_meds_state(now_utc)
+    broadcast_change(app, "temp_logged")
+    return web.json_response({"temp_log": temp_log, "meds": meds_state}, status=201)
+
+
+async def handle_delete_temp(request: web.Request) -> web.Response:
+    db = request.app[DB_KEY]
+    log_id = int(request.match_info["id"])
+    if not db.delete_temp_log(log_id):
+        return web.json_response({"error": "Temperature entry not found."}, status=404)
+    broadcast_change(request.app, "temp_deleted")
+    return web.json_response({"deleted": True})
+
+
+# ------------------------------------------------------------------
 # App Factory & Lifecycle
 # ------------------------------------------------------------------
 async def _on_startup(app: web.Application) -> None:
@@ -979,6 +1187,15 @@ def create_app(
     app.router.add_post("/api/checklists/{id:\\d+}/items", handle_add_checklist_item)
     app.router.add_patch("/api/checklist-items/{id:\\d+}", handle_update_checklist_item)
     app.router.add_delete("/api/checklist-items/{id:\\d+}", handle_delete_checklist_item)
+
+    app.router.add_get("/api/meds", handle_get_meds)
+    app.router.add_post("/api/kids", handle_create_kid)
+    app.router.add_patch("/api/kids/{id:\\d+}", handle_update_kid)
+    app.router.add_delete("/api/kids/{id:\\d+}", handle_delete_kid)
+    app.router.add_post("/api/meds", handle_log_med)
+    app.router.add_delete("/api/meds/{id:\\d+}", handle_delete_med)
+    app.router.add_post("/api/temps", handle_log_temp)
+    app.router.add_delete("/api/temps/{id:\\d+}", handle_delete_temp)
 
     if start_background_tasks:
         app.on_startup.append(_on_startup)

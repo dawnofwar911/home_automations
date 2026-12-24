@@ -50,9 +50,15 @@ TIME_RE = re.compile(
 RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
     "properties": {
+        "entry_type": {"type": "STRING", "enum": ["task", "med", "temp"]},
         "transcript": {"type": "STRING"},
         "title": {"type": "STRING"},
         "assigned_to_name": {"type": "STRING", "nullable": True},
+        "kid_name": {"type": "STRING", "nullable": True},
+        "med_key": {"type": "STRING", "enum": ["", "calpol", "nurofen", "custom"]},
+        "med_name": {"type": "STRING"},
+        "dose": {"type": "STRING"},
+        "temp_c": {"type": "NUMBER", "nullable": True},
         "due_date": {"type": "STRING", "nullable": True},
         "due_time": {"type": "STRING", "nullable": True},
         "all_day": {"type": "BOOLEAN"},
@@ -101,16 +107,136 @@ def _combine_due(due_date: str | None, due_time: str | None, all_day: bool) -> t
     return clean_date, True
 
 
+def _extract_time(working: str) -> tuple[str | None, str]:
+    for match in TIME_RE.finditer(working):
+        full = match.group(0)
+        hour_s, min_s, ampm = match.groups()
+        has_colon = min_s is not None
+        has_ampm = ampm is not None
+        has_at = full.lower().strip().startswith("at ")
+        if not (has_colon or has_ampm or has_at):
+            continue
+        hour = int(hour_s)
+        minute = int(min_s or 0)
+        if ampm:
+            ap = ampm.lower()
+            if ap == "pm" and hour < 12:
+                hour += 12
+            elif ap == "am" and hour == 12:
+                hour = 0
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return f"{hour:02d}:{minute:02d}", (working[: match.start()] + " " + working[match.end() :])
+    return None, working
+
+
+def _match_kid(name_candidate: str | None, kids: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    if not kids:
+        return None
+    if not name_candidate:
+        return None
+    return _match_member(name_candidate, kids)
+
+
+def _find_kid_in_text(text: str, kids: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+    if not kids:
+        return None
+    for kid in kids:
+        first = re.escape(kid["name"].split()[0])
+        if re.search(rf"\b{first}\b", text, re.IGNORECASE):
+            return kid
+    return None
+
+
 def _fallback_parse(
     text: str,
     members: list[dict[str, Any]],
     now_local: datetime,
     *,
     current_member: dict[str, Any] | None = None,
+    kids: list[dict[str, Any]] | None = None,
     warning: str = "",
 ) -> dict[str, Any]:
     raw = (text or "").strip()
     working = raw
+
+    # 0a. Detect temperature log ("Leo temp 38.4", "temperature is 38.2°C at 9:15")
+    temp_keyword = re.search(r"\b(?:temp(?:erature)?|fever)\b", raw, re.IGNORECASE)
+    temp_val_match = re.search(r"\b(3[4-9](?:\.\d)?|4[0-2](?:\.\d)?)\s*(?:°\s*c|deg(?:rees?)?\s*c?)?\b", raw, re.IGNORECASE)
+    if temp_keyword and temp_val_match:
+        temp_c = round(float(temp_val_match.group(1)), 1)
+        matched_kid = _find_kid_in_text(raw, kids)
+        due_time, _ = _extract_time(raw)
+        due_at, all_day = _combine_due(
+            now_local.date().isoformat() if due_time else None,
+            due_time,
+            all_day=(due_time is None),
+        )
+        res: dict[str, Any] = {
+            "entry_type": "temp",
+            "transcript": raw,
+            "title": f"{matched_kid['name'] + ' ' if matched_kid else ''}temp {temp_c:.1f}°C",
+            "assigned_to_id": None,
+            "assigned_to_name": None,
+            "kid_id": matched_kid["id"] if matched_kid else None,
+            "kid_name": matched_kid["name"] if matched_kid else None,
+            "med_key": "",
+            "med_name": "",
+            "dose": "",
+            "temp_c": temp_c,
+            "due_at": due_at,
+            "all_day": all_day,
+            "recurrence": "",
+            "notes": "",
+            "location": "",
+            "parsed_by": "fallback",
+        }
+        if warning:
+            res["warning"] = warning
+        return res
+
+    # 0b. Detect given medicine ("Gave Leo 5ml Calpol at 9:15" — NOT "Buy Calpol")
+    gave_match = re.search(r"\b(?:gave|given|had|took|dosed)\b", raw, re.IGNORECASE)
+    med_match = re.search(r"\b(calpol|paracetamol|nurofen|ibuprofen)\b", raw, re.IGNORECASE)
+    if gave_match and med_match:
+        word = med_match.group(1).lower()
+        if word in ("calpol", "paracetamol"):
+            med_key = "calpol"
+            med_name = "Calpol (Paracetamol)"
+        else:
+            med_key = "nurofen"
+            med_name = "Nurofen (Ibuprofen)"
+        dose_match = re.search(r"\b(\d+(?:\.\d+)?\s*(?:ml|mg|drops?|sachets?|tablets?))\b", raw, re.IGNORECASE)
+        dose_str = re.sub(r"\s+", "", dose_match.group(1)).lower() if dose_match else ""
+        matched_kid = _find_kid_in_text(raw, kids)
+        due_time, _ = _extract_time(raw)
+        due_at, all_day = _combine_due(
+            now_local.date().isoformat() if due_time else None,
+            due_time,
+            all_day=(due_time is None),
+        )
+        res = {
+            "entry_type": "med",
+            "transcript": raw,
+            "title": f"{matched_kid['name'] + ': ' if matched_kid else ''}{med_name}{(' ' + dose_str) if dose_str else ''}",
+            "assigned_to_id": None,
+            "assigned_to_name": None,
+            "kid_id": matched_kid["id"] if matched_kid else None,
+            "kid_name": matched_kid["name"] if matched_kid else None,
+            "med_key": med_key,
+            "med_name": med_name,
+            "dose": dose_str,
+            "temp_c": None,
+            "due_at": due_at,
+            "all_day": all_day,
+            "recurrence": "",
+            "notes": "",
+            "location": "",
+            "parsed_by": "fallback",
+        }
+        if warning:
+            res["warning"] = warning
+        return res
+
     assigned_member: dict[str, Any] | None = None
 
     # 1. Detect assignee ("for Sam", "Sam:", "ask Sam to ...")
@@ -207,26 +333,7 @@ def _fallback_parse(
 
     # 3. Detect time (require ":" or "am/pm" or explicit "at <hour>")
     if due_time is None:
-        for match in TIME_RE.finditer(working):
-            full = match.group(0)
-            hour_s, min_s, ampm = match.groups()
-            has_colon = min_s is not None
-            has_ampm = ampm is not None
-            has_at = full.lower().strip().startswith("at ")
-            if not (has_colon or has_ampm or has_at):
-                continue
-            hour = int(hour_s)
-            minute = int(min_s or 0)
-            if ampm:
-                ap = ampm.lower()
-                if ap == "pm" and hour < 12:
-                    hour += 12
-                elif ap == "am" and hour == 12:
-                    hour = 0
-            if 0 <= hour <= 23 and 0 <= minute <= 59:
-                due_time = f"{hour:02d}:{minute:02d}"
-                working = working[: match.start()] + " " + working[match.end() :]
-                break
+        due_time, working = _extract_time(working)
 
     # 4. Clean up leftover punctuation and whitespace for title
     title = re.sub(r"\s+", " ", working).strip(" ,.-:;")
@@ -237,10 +344,17 @@ def _fallback_parse(
 
     due_at, all_day = _combine_due(due_date, due_time, all_day=(due_time is None))
     result: dict[str, Any] = {
+        "entry_type": "task",
         "transcript": raw,
         "title": title,
         "assigned_to_id": assigned_member["id"] if assigned_member else None,
         "assigned_to_name": assigned_member["name"] if assigned_member else None,
+        "kid_id": None,
+        "kid_name": None,
+        "med_key": "",
+        "med_name": "",
+        "dose": "",
+        "temp_c": None,
         "due_at": due_at,
         "all_day": all_day,
         "recurrence": recurrence,
@@ -263,6 +377,7 @@ async def parse_capture(
     config: AppConfig,
     session: aiohttp.ClientSession,
     current_member_name: str | None = None,
+    kids: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Parse a natural-language text or voice clip into a structured task card."""
     clean_text = (text or "").strip()
@@ -286,25 +401,35 @@ async def parse_capture(
             members,
             now_local,
             current_member=current_member,
+            kids=kids,
             warning="No Gemini API key configured — used quick local parser.",
         )
 
     member_names = [m["name"] for m in members]
+    kid_names = [k["name"] for k in (kids or [])]
     speaker_hint = f"The person speaking/typing is {current_member_name}. " if current_member_name else ""
     self_rule = (
         f"- If the speaker says 'for me', 'remind me', or 'I need to', set assigned_to_name to '{current_member_name}'.\n"
         if current_member_name
         else ""
     )
+    children_line = f"Children: {', '.join(kid_names)}.\n" if kid_names else ""
     prompt = (
-        "You extract a single household task from a parent's voice note or text message.\n"
+        "You extract a single household entry (task, medicine dose given to a child, or child temperature reading) from a parent's voice note or text message.\n"
         f"Current local date/time: {now_local.strftime('%A, %Y-%m-%d %H:%M')}.\n"
         f"Household members: {', '.join(member_names) if member_names else 'none'}.\n"
+        f"{children_line}"
         f"{speaker_hint}"
         "Rules:\n"
+        "- entry_type: 'med' ONLY when a parent says a child WAS GIVEN / took / had a medicine (e.g. 'Gave Leo 5ml Calpol at 9:15'). NEVER use 'med' for buying/picking up medicine (e.g. 'Buy Calpol from Boots' -> 'task'). Use 'temp' when logging a body temperature reading (e.g. 'Leo temp 38.4'). Otherwise 'task'.\n"
         "- transcript: verbatim text of what was said/typed.\n"
         "- title: short, clear action title (no assignee name or date fluff unless part of the task).\n"
         "- assigned_to_name: exact name from Household members if mentioned (e.g. 'for Sam', 'it's for Alex'), else null.\n"
+        "- kid_name: exact name from Children (or child's first name mentioned) for 'med'/'temp', else null.\n"
+        "- med_key: 'calpol' for Calpol/Paracetamol, 'nurofen' for Nurofen/Ibuprofen, 'custom' for other medicine given, else ''.\n"
+        "- med_name: medicine display name when entry_type='med', else ''.\n"
+        "- dose: dosage string like '5ml' or '2.5ml' when entry_type='med', else ''.\n"
+        "- temp_c: numeric Celsius temperature (e.g. 38.4) when entry_type='temp', else null.\n"
         f"{self_rule}"
         "- due_date: YYYY-MM-DD resolved relative to Current local date/time, or null if no date.\n"
         "- due_time: 24-hour HH:MM if a specific time is given, else null.\n"
@@ -312,7 +437,7 @@ async def parse_capture(
         "- recurrence: '' (one-off), 'daily', 'weekdays', 'weekly', or 'monthly' if repeated.\n"
         "- notes: any extra context (keep concise, empty string if none).\n"
         "- location: place/clinic/shop if mentioned, else empty string.\n"
-        "- NEVER invent or guess a task. If the audio is silent/unintelligible or the message contains no actionable task or reminder, return empty strings for transcript and title.\n"
+        "- NEVER invent or guess an entry. If the audio is silent/unintelligible or the message contains no actionable task, medicine dose, or temperature, return empty strings for transcript and title.\n"
     )
     if clean_text:
         prompt += f"\nMessage: {clean_text}"
@@ -394,6 +519,7 @@ async def parse_capture(
                 members,
                 now_local,
                 current_member=current_member,
+                kids=kids,
                 warning=f"Gemini unavailable ({detail}) — used quick local parser.",
             )
         raise RuntimeError(f"Gemini unavailable ({detail}).")
@@ -409,27 +535,62 @@ async def parse_capture(
                 members,
                 now_local,
                 current_member=current_member,
+                kids=kids,
                 warning="Could not read Gemini response — used quick local parser.",
             )
         raise RuntimeError("Could not parse Gemini response.")
 
+    entry_type = str(parsed.get("entry_type") or "task").strip().lower()
+    if entry_type not in {"task", "med", "temp"}:
+        entry_type = "task"
     matched = _match_member(parsed.get("assigned_to_name"), members)
+    matched_kid = _match_kid(parsed.get("kid_name"), kids)
     due_at, all_day = _combine_due(
         parsed.get("due_date"),
         parsed.get("due_time"),
         bool(parsed.get("all_day", False)),
     )
+    med_key = str(parsed.get("med_key") or "").strip().lower()
+    if med_key not in {"", "calpol", "nurofen", "custom"}:
+        med_key = "custom" if entry_type == "med" else ""
+    med_name = str(parsed.get("med_name") or "").strip()
+    if entry_type == "med" and not med_name:
+        if med_key == "calpol":
+            med_name = "Calpol (Paracetamol)"
+        elif med_key == "nurofen":
+            med_name = "Nurofen (Ibuprofen)"
+    dose = str(parsed.get("dose") or "").strip()
+    raw_temp = parsed.get("temp_c")
+    temp_c: float | None = None
+    if raw_temp is not None:
+        try:
+            temp_c = round(float(raw_temp), 1)
+        except (TypeError, ValueError):
+            temp_c = None
+
     title = str(parsed.get("title") or "").strip()
     if not title:
-        raise ValueError("Didn't catch a task — try saying or typing it again.")
+        if entry_type == "med" and (med_name or med_key):
+            title = f"{med_name or med_key}{(' ' + dose) if dose else ''}"
+        elif entry_type == "temp" and temp_c is not None:
+            title = f"Temp {temp_c:.1f}°C"
+        else:
+            raise ValueError("Didn't catch a task — try saying or typing it again.")
     rec = str(parsed.get("recurrence") or "").strip().lower()
     if rec not in {"", "daily", "weekdays", "weekly", "monthly"}:
         rec = ""
     return {
+        "entry_type": entry_type,
         "transcript": str(parsed.get("transcript") or clean_text).strip(),
         "title": title,
         "assigned_to_id": matched["id"] if matched else None,
         "assigned_to_name": matched["name"] if matched else None,
+        "kid_id": matched_kid["id"] if matched_kid else None,
+        "kid_name": matched_kid["name"] if matched_kid else (str(parsed.get("kid_name") or "").strip() or None),
+        "med_key": med_key,
+        "med_name": med_name,
+        "dose": dose,
+        "temp_c": temp_c,
         "due_at": due_at,
         "all_day": all_day,
         "recurrence": rec,

@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Callable
 
 import aiohttp
@@ -394,6 +394,67 @@ class HAClient:
             tag=f"sorted-task-{task['id']}-update" if not actions else f"sorted-task-{task['id']}",
         )
 
+    async def send_med_logged(
+        self,
+        db: Database,
+        kid: dict[str, Any],
+        med_log: dict[str, Any],
+        actor: dict[str, Any],
+        recipients: list[dict[str, Any]],
+        given_local_hhmm: str,
+        next_safe_local_hhmm: str,
+    ) -> list[dict[str, Any]]:
+        sent: list[dict[str, Any]] = []
+        dose_text = med_log.get("dose") or "a dose"
+        for recipient in recipients:
+            if recipient["id"] == actor["id"]:
+                continue
+            entry = await self._send_raw_notification(
+                db=db,
+                member=recipient,
+                kind="med_logged",
+                title=f"{kid['name']}: {med_log['med_name']} logged",
+                message=(
+                    f"{actor['name']} gave {dose_text} at {given_local_hhmm}. "
+                    f"Next safe: {next_safe_local_hhmm}."
+                ),
+                actions=[],
+                tag=f"sorted-med-{kid['id']}-{med_log['med_key']}",
+            )
+            sent.append(entry)
+        return sent
+
+    async def send_fever_alert(
+        self,
+        db: Database,
+        kid: dict[str, Any],
+        temp_log: dict[str, Any],
+        actor: dict[str, Any],
+        recipients: list[dict[str, Any]],
+        measured_local_hhmm: str,
+    ) -> list[dict[str, Any]]:
+        if float(temp_log["temp_c"]) < 38.0:
+            return []
+        sent: list[dict[str, Any]] = []
+        notes = str(temp_log.get("notes") or "").strip()
+        msg = f"{actor['name']} logged {float(temp_log['temp_c']):.1f}°C at {measured_local_hhmm}"
+        if notes:
+            msg = f"{msg} ({notes})"
+        for recipient in recipients:
+            if recipient["id"] == actor["id"]:
+                continue
+            entry = await self._send_raw_notification(
+                db=db,
+                member=recipient,
+                kind="temp_alert",
+                title=f"{kid['name']}: Fever {float(temp_log['temp_c']):.1f}°C",
+                message=msg,
+                actions=[],
+                tag=f"sorted-temp-{kid['id']}",
+            )
+            sent.append(entry)
+        return sent
+
     async def send_reminder(
         self,
         db: Database,
@@ -721,6 +782,73 @@ class HAClient:
                     },
                 )
             )
+
+        # Kids' Medicine & Fever Tracker sensor
+        meds_state = db.get_meds_state(now_local.astimezone(timezone.utc))
+        local_tz = now_local.tzinfo
+        active_cooldowns: list[dict[str, Any]] = []
+        latest_temps: list[dict[str, Any]] = []
+        any_recent_dose = False
+
+        for kid in meds_state["kids"]:
+            if kid.get("latest_temp"):
+                lt = kid["latest_temp"]
+                latest_temps.append(
+                    {
+                        "kid": kid["name"],
+                        "temp_c": lt["temp_c"],
+                        "measured_at": lt["measured_at"],
+                        "is_fever": lt["is_fever"],
+                    }
+                )
+            for st in kid["statuses"]:
+                if st["last_dose"] is not None:
+                    any_recent_dose = True
+                    if not st["is_safe_now"] and st["next_safe_at"]:
+                        ns_utc = datetime.fromisoformat(st["next_safe_at"])
+                        ns_local = ns_utc.astimezone(local_tz) if local_tz else ns_utc.astimezone()
+                        active_cooldowns.append(
+                            {
+                                "kid": kid["name"],
+                                "medicine": st["short_name"],
+                                "dose": st["last_dose"]["dose"],
+                                "given_at": st["last_dose"]["given_at"],
+                                "next_safe_at": st["next_safe_at"],
+                                "next_safe_local": ns_local.strftime("%H:%M"),
+                                "doses_24h": st["doses_24h"],
+                                "max_doses_24h": st["max_doses_24h"],
+                                "cap_reached": st["cap_reached"],
+                            }
+                        )
+
+        active_cooldowns.sort(key=lambda c: c["next_safe_at"])
+        if active_cooldowns:
+            soonest = active_cooldowns[0]
+            med_sensor_state = soonest["next_safe_local"]
+            summary = f"{soonest['kid']} {soonest['medicine']} safe at {soonest['next_safe_local']}"
+        elif any_recent_dose:
+            med_sensor_state = "Safe now"
+            summary = "All recent medicines are safe for next dose"
+        else:
+            med_sensor_state = "No recent doses"
+            summary = "No doses logged in the last 24h"
+
+        payloads.append(
+            (
+                "sensor.sorted_next_med_dose",
+                {
+                    "state": med_sensor_state,
+                    "attributes": {
+                        "friendly_name": "Sorted Kids Meds",
+                        "icon": "mdi:pill",
+                        "active_cooldown_count": len(active_cooldowns),
+                        "active_cooldowns": active_cooldowns,
+                        "latest_temps": latest_temps,
+                        "summary": summary,
+                    },
+                },
+            )
+        )
 
         for entity_id, body in payloads:
             try:

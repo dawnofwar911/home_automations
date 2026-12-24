@@ -1,0 +1,102 @@
+# Family Dashboard Example for Home Assistant
+#
+# How to use:
+# 1. In Home Assistant: Settings → Dashboards → Add Dashboard → New dashboard from scratch
+# 2. Open the new dashboard → Edit (pencil) → ⋮ → Raw configuration editor
+# 3. Paste everything below, update the weather & calendar entity IDs to match yours, and Save.
+#
+# Tip: Only uses built-in Home Assistant cards (zero HACS dependencies, zero extra RAM on HA Green).
+
+title: Family
+views:
+  - title: Today
+    path: today
+    icon: mdi:home-heart
+    cards:
+      - type: vertical-stack
+        cards:
+          # Quick-open Sorted app button
+          - type: button
+            name: Open Sorted
+            icon: mdi:check-decagram-outline
+            tap_action:
+              action: navigate
+              navigation_path: /f15f9573_sorted
+
+          # Live counts from Sorted
+          - type: grid
+            columns: 2
+            square: false
+            cards:
+              - type: tile
+                entity: sensor.sorted_tasks_today
+                name: Due Today
+                color: indigo
+              - type: tile
+                entity: sensor.sorted_next_med_dose
+                name: Kids Meds
+                color: teal
+              - type: tile
+                entity: sensor.sorted_alex_daniels_tasks
+                name: Alex
+                color: blue
+              - type: tile
+                entity: sensor.sorted_emma_tasks
+                name: Emma
+                color: pink
+
+          # Today's tasks list (from sensor.sorted_tasks_today)
+          - type: markdown
+            title: Tasks Due Today
+            content: |
+              {% set tasks = state_attr('sensor.sorted_tasks_today', 'tasks') or [] %}
+              {% if tasks | length == 0 %}
+              All clear for today!
+              {% else %}
+              {% for t in tasks -%}
+              - **{{ t.title }}** — {{ t.assigned_to }}{% if t.due_at and 'T' in t.due_at %} ({{ t.due_at.split('T')[1][:5] }}){% endif %}{% if t.status == 'pending' %} *(waiting)*{% endif %}
+              {% endfor %}
+              {% endif %}
+
+          # Active medicine cooldowns & latest temps
+          - type: markdown
+            title: Kids' Medicine & Fever
+            content: |
+              {% set cools = state_attr('sensor.sorted_next_med_dose', 'active_cooldowns') or [] %}
+              {% set temps = state_attr('sensor.sorted_next_med_dose', 'latest_temps') or [] %}
+              {% if cools | length == 0 and temps | length == 0 %}
+              No recent doses or temperatures logged.
+              {% else %}
+              {% for c in cools -%}
+              - **{{ c.kid }} — {{ c.medicine }}** ({{ c.dose or 'dose' }}): safe at **{{ c.next_safe_local }}** ({{ c.doses_24h }}/{{ c.max_doses_24h }} in 24h){% if c.cap_reached %} **⚠️ 24h limit**{% endif %}
+              {% endfor %}
+              {% for t in temps -%}
+              - **{{ t.kid }} temp:** {{ "%.1f"|format(t.temp_c) }}°C{% if t.is_fever %} **🔥 Fever**{% endif %}
+              {% endfor %}
+              {% endif %}
+
+      - type: vertical-stack
+        cards:
+          # Weather — replace weather.forecast_home with your weather entity ID
+          - type: weather-forecast
+            entity: weather.forecast_home
+            forecast_type: daily
+
+          # Family Calendar — replace calendar.family with your calendar entity ID(s)
+          - type: calendar
+            title: Family Calendar
+            initial_view: listWeek
+            entities:
+              - calendar.family
+
+          # AdGuard Home quick status (enable the AdGuard Home integration if not added yet)
+          - type: entities
+            title: AdGuard Home
+            show_header_toggle: false
+            entities:
+              - entity: switch.adguard_home_protection
+                name: Ad blocking
+              - entity: sensor.adguard_home_dns_queries
+                name: DNS queries
+              - entity: sensor.adguard_home_dns_queries_blocked_ratio
+                name: Blocked %

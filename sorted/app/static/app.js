@@ -28,6 +28,8 @@ const RECURRENCE_LABELS = {
 
 const CHECKLIST_ICONS = ["🎒", "🏊", "🧳", "👶", "🚗", "🏠", "🛒", "🎉"];
 
+const DOSE_CHIPS = ["2.5ml", "5ml", "7.5ml", "10ml"];
+
 const state = {
   appMode: "dev",
   currentMember: null,
@@ -36,6 +38,9 @@ const state = {
   members: [],
   tasks: [],
   checklists: [],
+  meds: { presets: [], kids: [], active_cooldown_count: 0 },
+  selectedKidId: null,
+  openMedForm: null, // { type: 'calpol'|'nurofen'|'custom'|'temp'|'add_kid'|'edit_kid', prefill: {} }
   notifications: [],
   discovery: { persons: [], notify_services: [] },
   geminiConfigured: false,
@@ -149,6 +154,39 @@ function formatDue(dueAt, allDay) {
   return `${dayLabel} · ${timePart}`;
 }
 
+function formatLocalDateTimeInputs(isoUtcOrDue) {
+  const pad = (n) => String(n).padStart(2, "0");
+  let dt = new Date();
+  if (isoUtcOrDue) {
+    const parsed = new Date(isoUtcOrDue);
+    if (!Number.isNaN(parsed.getTime())) {
+      dt = parsed;
+    } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(isoUtcOrDue)) {
+      return { date: isoUtcOrDue.slice(0, 10), time: isoUtcOrDue.slice(11, 16) };
+    }
+  }
+  return {
+    date: `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`,
+    time: `${pad(dt.getHours())}:${pad(dt.getMinutes())}`,
+  };
+}
+
+function formatClockTime(isoStr) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatDurationMinutes(mins) {
+  const total = Math.max(0, Number(mins) || 0);
+  if (total < 60) return `${total}m`;
+  const h = Math.floor(total / 60);
+  const m = total % 60;
+  return m ? `${h}h ${m}m` : `${h}h`;
+}
+
 function formatRelativeTime(isoStr) {
   if (!isoStr) return "";
   const d = new Date(isoStr);
@@ -203,6 +241,8 @@ async function loadBootstrap() {
     state.currentMember = data.current_member;
     state.tasks = data.tasks || [];
     state.checklists = data.checklists || [];
+    state.meds = data.meds || { presets: [], kids: [], active_cooldown_count: 0 };
+    ensureSelectedKid();
     state.notifications = data.notifications || [];
     state.geminiConfigured = Boolean(data.gemini_configured);
     state.geminiModel = data.gemini_model || "";
@@ -228,14 +268,17 @@ async function refreshTasksAndNotifs() {
   }
   state.isRefreshing = true;
   try {
-    const [tasksData, notifData, listsData] = await Promise.all([
+    const [tasksData, notifData, listsData, medsData] = await Promise.all([
       api("api/tasks"),
       api("api/notifications?limit=30"),
       api("api/checklists"),
+      api("api/meds"),
     ]);
     state.tasks = tasksData.tasks || [];
     state.notifications = notifData.notifications || [];
     state.checklists = listsData.checklists || [];
+    state.meds = medsData.meds || { presets: [], kids: [], active_cooldown_count: 0 };
+    ensureSelectedKid();
     renderHeader();
     renderTimeline();
     renderNotifications();
@@ -253,10 +296,15 @@ function isUserEditing() {
       (active.id === "newChecklistTitle" ||
         (active.closest && active.closest(".checklist-add-form")))
   );
+  const typingInMed = Boolean(
+    active && active.closest && active.closest(".med-form-card")
+  );
   return Boolean(
     state.openInlinePanel ||
       state.openNotifReschedule ||
+      state.openMedForm ||
       typingInChecklist ||
+      typingInMed ||
       !el("settingsBackdrop").hidden ||
       !el("confirmCard").hidden
   );
@@ -442,6 +490,58 @@ function closeConfirmCard() {
   el("confirmCard").hidden = true;
 }
 
+function ensureSelectedKid() {
+  const kids = (state.meds && state.meds.kids) || [];
+  if (!kids.length) {
+    state.selectedKidId = null;
+    return;
+  }
+  if (!kids.some((k) => k.id === state.selectedKidId)) {
+    state.selectedKidId = kids[0].id;
+  }
+}
+
+function handleParsedCaptureResult(parsed, sourceLabel) {
+  if (parsed.entry_type === "med" || parsed.entry_type === "temp") {
+    el("captureInput").value = parsed.transcript || el("captureInput").value;
+    closeConfirmCard();
+    state.activeTab = "meds";
+    ensureSelectedKid();
+    if (parsed.kid_id) {
+      state.selectedKidId = parsed.kid_id;
+    }
+    const formType =
+      parsed.entry_type === "temp"
+        ? "temp"
+        : parsed.med_key === "nurofen"
+          ? "nurofen"
+          : parsed.med_key === "calpol"
+            ? "calpol"
+            : "custom";
+    const dtParts = formatLocalDateTimeInputs(parsed.due_at || null);
+    state.openMedForm = {
+      type: formType,
+      prefill: {
+        med_name: parsed.med_name || "",
+        dose: parsed.dose || "",
+        temp_c: parsed.temp_c != null ? String(parsed.temp_c) : "",
+        date: dtParts.date,
+        time: dtParts.time,
+        notes: parsed.notes || "",
+      },
+    };
+    updateTabsUI();
+    renderTimeline();
+    showToast(
+      parsed.entry_type === "temp"
+        ? "Parsed temperature — check & tap Log"
+        : "Parsed medicine — check & tap Log dose"
+    );
+    return;
+  }
+  openConfirmCard(parsed, sourceLabel);
+}
+
 async function handleParseText() {
   const input = el("captureInput");
   const text = input.value.trim();
@@ -462,7 +562,7 @@ async function handleParseText() {
       parsed.parsed_by === "gemini"
         ? "Sorted by Gemini — tap to confirm"
         : "Sorted locally — tap to confirm";
-    openConfirmCard(parsed, label);
+    handleParsedCaptureResult(parsed, label);
   } catch (err) {
     showToast(err.message);
   } finally {
@@ -518,7 +618,7 @@ async function uploadAudioForParse(blob, mimeType) {
       parsed.parsed_by === "gemini"
         ? "Heard & sorted by Gemini — tap to confirm"
         : "Heard & sorted — tap to confirm";
-    openConfirmCard(parsed, label);
+    handleParsedCaptureResult(parsed, label);
   } catch (err) {
     showToast(err.message);
   } finally {
@@ -680,12 +780,16 @@ function getFilteredTasks() {
   el("countSent").textContent = String(sent.length);
   el("countEveryone").textContent = String(everyone.length);
   el("countLists").textContent = String(state.checklists.length);
+  const cooldownCount = Number((state.meds && state.meds.active_cooldown_count) || 0);
+  const countMedsEl = el("countMeds");
+  countMedsEl.textContent = String(cooldownCount);
+  countMedsEl.classList.toggle("is-alert", cooldownCount > 0);
   el("countDone").textContent = String(done.length);
 
   if (state.activeTab === "for_me") return forMe;
   if (state.activeTab === "sent") return sent;
   if (state.activeTab === "everyone") return everyone;
-  if (state.activeTab === "lists") return [];
+  if (state.activeTab === "lists" || state.activeTab === "meds") return [];
   return done;
 }
 
@@ -954,11 +1058,256 @@ function renderChecklists() {
   container.innerHTML = createForm + cards;
 }
 
+function renderMedsTab() {
+  const container = el("timelineContainer");
+  const kids = (state.meds && state.meds.kids) || [];
+  ensureSelectedKid();
+
+  if (!kids.length || (state.openMedForm && state.openMedForm.type === "add_kid")) {
+    const cancelBtn = kids.length
+      ? `<button type="button" class="btn btn-ghost btn-sm" data-close-med-form="1">Cancel</button>`
+      : "";
+    const intro = !kids.length
+      ? `<div class="empty-state" style="padding:26px 18px;"><strong>Kids’ Medicine &amp; Fever Tracker</strong>Track Calpol &amp; Nurofen doses, see safe next-dose countdowns, and log temperatures in °C. Add your first child below to get started.</div>`
+      : "";
+    container.innerHTML =
+      intro +
+      `<form class="med-form-card" id="addKidForm">
+        <div class="confirm-header">
+          <span class="confirm-label">Add a child</span>
+          ${cancelBtn}
+        </div>
+        <div class="field-row">
+          <label class="field"><span>Name</span><input type="text" id="newKidName" placeholder="e.g. Leo" required></label>
+          <label class="field"><span>Notes (optional)</span><input type="text" id="newKidNotes" placeholder="e.g. Dose weight / allergies"></label>
+        </div>
+        <div class="confirm-actions">
+          <button type="submit" class="btn btn-primary btn-sm">Add child</button>
+        </div>
+      </form>
+      <p class="med-disclaimer">Guidance only — always follow the bottle label &amp; NHS advice for your child’s age and weight.</p>`;
+    return;
+  }
+
+  const kid = kids.find((k) => k.id === state.selectedKidId) || kids[0];
+  const kidBar = `
+    <div class="kid-bar">
+      ${kids
+        .map(
+          (k) => `
+          <button
+            type="button"
+            class="kid-pill ${k.id === kid.id ? "is-active" : ""}"
+            style="--pill-color:${escapeHtml(k.color)}"
+            data-select-kid="${k.id}"
+          >
+            <span class="dot" style="background:${escapeHtml(k.color)}"></span>
+            ${escapeHtml(k.name)}
+          </button>`
+        )
+        .join("")}
+      <button type="button" class="btn btn-secondary btn-sm" data-open-med-form="add_kid">+ Child</button>
+      <button type="button" class="btn btn-ghost btn-sm" data-open-med-form="edit_kid">Edit</button>
+    </div>`;
+
+  const tempHtml = kid.latest_temp
+    ? `<span class="temp-pill ${kid.latest_temp.is_fever ? "is-fever" : ""}">🌡️ ${Number(kid.latest_temp.temp_c).toFixed(1)}°C · ${escapeHtml(formatRelativeTime(kid.latest_temp.measured_at))}</span>`
+    : `<span class="capture-hint">No temperature logged yet</span>`;
+
+  const statusCards = (kid.statuses || [])
+    .map((st) => {
+      const cardCls = st.cap_reached ? "is-cap" : st.is_safe_now ? "" : "is-wait";
+      const badgeCls = st.cap_reached ? "is-cap" : st.is_safe_now ? "is-safe" : "is-wait";
+      let badgeText = "Safe now";
+      if (st.cap_reached) {
+        badgeText = `24h limit (${st.doses_24h}/${st.max_doses_24h}) · safe ${formatClockTime(st.next_safe_at)}`;
+      } else if (!st.is_safe_now && st.next_safe_at) {
+        badgeText = `Safe at ${formatClockTime(st.next_safe_at)} (${formatDurationMinutes(st.minutes_until_safe)})`;
+      }
+      const lastLine = st.last_dose
+        ? `Last: ${escapeHtml(st.last_dose.dose || "dose")} at ${escapeHtml(formatClockTime(st.last_dose.given_at))}${st.last_dose.given_by_name ? ` (${escapeHtml(st.last_dose.given_by_name)})` : ""}`
+        : `No doses in the last 24h`;
+      const capLine =
+        st.max_doses_24h > 0
+          ? `${st.doses_24h}/${st.max_doses_24h} in 24h · min ${st.min_interval_hours}h apart`
+          : `${st.doses_24h} in 24h · min ${st.min_interval_hours}h apart`;
+      return `
+        <article class="med-status-card ${cardCls}">
+          <div class="med-status-head">
+            <h3 class="med-status-title">${escapeHtml(st.short_name)}</h3>
+            <span class="med-status-badge ${badgeCls}">${escapeHtml(badgeText)}</span>
+          </div>
+          <div class="med-status-sub">${lastLine}</div>
+          <div class="med-status-sub">${escapeHtml(capLine)}</div>
+        </article>`;
+    })
+    .join("");
+
+  const quickActions = `
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+      ${tempHtml}
+      ${kid.notes ? `<span class="capture-hint">${escapeHtml(kid.notes)}</span>` : ""}
+    </div>
+    <div class="med-quick-actions">
+      <button type="button" class="btn btn-primary btn-sm" data-open-med-form="calpol">+ Calpol</button>
+      <button type="button" class="btn btn-primary btn-sm" data-open-med-form="nurofen">+ Nurofen</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-open-med-form="custom">+ Other med</button>
+      <button type="button" class="btn btn-warn btn-sm" data-open-med-form="temp">+ Temp (°C)</button>
+    </div>`;
+
+  let formHtml = "";
+  if (state.openMedForm) {
+    const f = state.openMedForm;
+    const pre = f.prefill || {};
+    const dtParts = pre.date && pre.time ? { date: pre.date, time: pre.time } : formatLocalDateTimeInputs(null);
+    if (f.type === "edit_kid") {
+      formHtml = `
+        <form class="med-form-card" id="editKidForm" data-kid-id="${kid.id}">
+          <div class="confirm-header">
+            <span class="confirm-label">Edit ${escapeHtml(kid.name)}</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-close-med-form="1">Cancel</button>
+          </div>
+          <div class="field-row">
+            <label class="field"><span>Name</span><input type="text" id="editKidName" value="${escapeHtml(kid.name)}" required></label>
+            <label class="field"><span>Notes</span><input type="text" id="editKidNotes" value="${escapeHtml(kid.notes || "")}"></label>
+          </div>
+          <div class="confirm-actions">
+            <button type="button" class="btn btn-danger btn-sm" data-delete-kid="${kid.id}">Remove child</button>
+            <button type="submit" class="btn btn-primary btn-sm">Save</button>
+          </div>
+        </form>`;
+    } else if (f.type === "temp") {
+      formHtml = `
+        <form class="med-form-card" id="logTempForm" data-kid-id="${kid.id}">
+          <div class="confirm-header">
+            <span class="confirm-label">Log temperature for ${escapeHtml(kid.name)}</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-close-med-form="1">Cancel</button>
+          </div>
+          <div class="field-row">
+            <label class="field"><span>Temperature (°C)</span><input type="number" step="0.1" min="34" max="43" id="tempValueInput" value="${escapeHtml(pre.temp_c || "")}" placeholder="e.g. 38.4" required></label>
+            <label class="field"><span>Notes (optional)</span><input type="text" id="tempNotesInput" value="${escapeHtml(pre.notes || "")}" placeholder="e.g. Before bed"></label>
+          </div>
+          <div class="field-row">
+            <label class="field"><span>Date</span><input type="date" id="tempDateInput" value="${escapeHtml(dtParts.date)}" required></label>
+            <label class="field"><span>Time</span><input type="time" id="tempTimeInput" value="${escapeHtml(dtParts.time)}" required></label>
+          </div>
+          <div class="capture-hint">Readings of 38.0°C or higher automatically alert the other parent.</div>
+          <div class="confirm-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Log temperature</button>
+          </div>
+        </form>`;
+    } else {
+      const preset = (state.meds.presets || []).find((p) => p.key === f.type) || {
+        key: f.type,
+        name: f.type === "nurofen" ? "Nurofen (Ibuprofen)" : f.type === "calpol" ? "Calpol (Paracetamol)" : "",
+        min_interval_hours: f.type === "nurofen" ? 6 : 4,
+        max_doses_24h: f.type === "nurofen" ? 3 : f.type === "calpol" ? 4 : 0,
+        default_dose: f.type === "nurofen" ? "2.5ml" : f.type === "calpol" ? "5ml" : "",
+      };
+      const defaultDose = pre.dose || preset.default_dose || "";
+      const titleLabel =
+        f.type === "custom" ? "Log other medicine" : `Log ${preset.name}`;
+      const customFields =
+        f.type === "custom"
+          ? `<div class="field-row">
+              <label class="field"><span>Medicine name</span><input type="text" id="medCustomName" value="${escapeHtml(pre.med_name || "")}" placeholder="e.g. Amoxicillin" required></label>
+              <label class="field"><span>Min hours between doses</span><input type="number" step="0.5" min="0.5" max="72" id="medIntervalInput" value="4"></label>
+            </div>
+            <label class="field"><span>Max doses per 24h (0 = no cap)</span><input type="number" min="0" max="24" id="medMaxInput" value="0"></label>`
+          : "";
+      const chipsHtml = DOSE_CHIPS.map(
+        (d) => `<button type="button" class="dose-chip" data-pick-dose="${d}">${d}</button>`
+      ).join("");
+      formHtml = `
+        <form class="med-form-card" id="logMedForm" data-kid-id="${kid.id}" data-med-key="${escapeHtml(f.type)}">
+          <div class="confirm-header">
+            <span class="confirm-label">${escapeHtml(titleLabel)} for ${escapeHtml(kid.name)}</span>
+            <button type="button" class="btn btn-ghost btn-sm" data-close-med-form="1">Cancel</button>
+          </div>
+          ${customFields}
+          <label class="field"><span>Dose</span><input type="text" id="medDoseInput" value="${escapeHtml(defaultDose)}" placeholder="e.g. 5ml"></label>
+          <div class="med-dose-chips">${chipsHtml}</div>
+          <div class="field-row">
+            <label class="field"><span>Date</span><input type="date" id="medDateInput" value="${escapeHtml(dtParts.date)}" required></label>
+            <label class="field"><span>Time</span><input type="time" id="medTimeInput" value="${escapeHtml(dtParts.time)}" required></label>
+          </div>
+          <label class="field"><span>Notes (optional)</span><input type="text" id="medNotesInput" value="${escapeHtml(pre.notes || "")}" placeholder="e.g. With milk"></label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="medNotifySafeInput" checked>
+            <span>Push alert when next dose is safe</span>
+          </label>
+          <div class="confirm-actions">
+            <button type="submit" class="btn btn-primary btn-sm">Log dose</button>
+          </div>
+        </form>`;
+    }
+  }
+
+  const combined = [
+    ...(kid.recent_meds || []).map((m) => ({
+      kind: "med",
+      ts: m.given_at,
+      item: m,
+    })),
+    ...(kid.recent_temps || []).map((t) => ({
+      kind: "temp",
+      ts: t.measured_at,
+      item: t,
+    })),
+  ]
+    .sort((a, b) => String(b.ts).localeCompare(String(a.ts)))
+    .slice(0, 16);
+
+  const historyHtml = combined.length
+    ? `<section>
+        <h2 class="group-heading">Recent history</h2>
+        <div class="med-history-card">
+          ${combined
+            .map((row) => {
+              if (row.kind === "med") {
+                const m = row.item;
+                return `
+                  <div class="med-history-row">
+                    <div class="med-history-main">
+                      <strong>💊 ${escapeHtml(m.med_name)}${m.dose ? ` · ${escapeHtml(m.dose)}` : ""}</strong>
+                      <span class="med-history-meta">${escapeHtml(formatClockTime(m.given_at))} (${escapeHtml(formatRelativeTime(m.given_at))})${m.given_by_name ? ` · ${escapeHtml(m.given_by_name)}` : ""}${m.notes ? ` · ${escapeHtml(m.notes)}` : ""}</span>
+                    </div>
+                    <button type="button" class="checklist-item-del" data-delete-med-log="${m.id}" aria-label="Delete medicine entry">×</button>
+                  </div>`;
+              }
+              const t = row.item;
+              return `
+                <div class="med-history-row">
+                  <div class="med-history-main">
+                    <strong>🌡️ ${Number(t.temp_c).toFixed(1)}°C${t.is_fever ? " · Fever" : ""}</strong>
+                    <span class="med-history-meta">${escapeHtml(formatClockTime(t.measured_at))} (${escapeHtml(formatRelativeTime(t.measured_at))})${t.logged_by_name ? ` · ${escapeHtml(t.logged_by_name)}` : ""}${t.notes ? ` · ${escapeHtml(t.notes)}` : ""}</span>
+                  </div>
+                  <button type="button" class="checklist-item-del" data-delete-temp-log="${t.id}" aria-label="Delete temperature entry">×</button>
+                </div>`;
+            })
+            .join("")}
+        </div>
+      </section>`
+    : `<div class="empty-state" style="padding:24px 16px;"><strong>No entries yet for ${escapeHtml(kid.name)}</strong>Tap Calpol, Nurofen, or Temp above — or say <em>“Gave ${escapeHtml(kid.name)} 5ml Calpol”</em> in the box at the top.</div>`;
+
+  container.innerHTML =
+    kidBar +
+    `<div class="med-grid">${statusCards}</div>` +
+    quickActions +
+    formHtml +
+    historyHtml +
+    `<p class="med-disclaimer">Guidance only — always follow the bottle label &amp; NHS advice for your child’s age and weight.</p>`;
+}
+
 function renderTimeline() {
   const container = el("timelineContainer");
   const filtered = getFilteredTasks();
   if (state.activeTab === "lists") {
     renderChecklists();
+    return;
+  }
+  if (state.activeTab === "meds") {
+    renderMedsTab();
     return;
   }
 
@@ -1490,6 +1839,73 @@ function initEvents() {
           await refreshTasksAndNotifs();
         })
         .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const selectKidBtn = e.target.closest("[data-select-kid]");
+    if (selectKidBtn) {
+      state.selectedKidId = Number(selectKidBtn.dataset.selectKid);
+      state.openMedForm = null;
+      renderMedsTab();
+      return;
+    }
+
+    const openMedBtn = e.target.closest("[data-open-med-form]");
+    if (openMedBtn) {
+      state.openMedForm = { type: openMedBtn.dataset.openMedForm, prefill: {} };
+      renderMedsTab();
+      return;
+    }
+
+    if (e.target.closest("[data-close-med-form]")) {
+      state.openMedForm = null;
+      renderMedsTab();
+      flushPendingRefresh();
+      return;
+    }
+
+    const pickDoseBtn = e.target.closest("[data-pick-dose]");
+    if (pickDoseBtn) {
+      const input = el("medDoseInput");
+      if (input) input.value = pickDoseBtn.dataset.pickDose;
+      return;
+    }
+
+    const delKidBtn = e.target.closest("[data-delete-kid]");
+    if (delKidBtn) {
+      const kidId = Number(delKidBtn.dataset.deleteKid);
+      api(`api/kids/${kidId}`, { method: "DELETE" })
+        .then(async () => {
+          state.openMedForm = null;
+          state.selectedKidId = null;
+          await refreshTasksAndNotifs();
+          showToast("Child removed");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const delMedLogBtn = e.target.closest("[data-delete-med-log]");
+    if (delMedLogBtn) {
+      const logId = Number(delMedLogBtn.dataset.deleteMedLog);
+      api(`api/meds/${logId}`, { method: "DELETE" })
+        .then(async () => {
+          await refreshTasksAndNotifs();
+          showToast("Entry removed");
+        })
+        .catch((err) => showToast(err.message));
+      return;
+    }
+
+    const delTempLogBtn = e.target.closest("[data-delete-temp-log]");
+    if (delTempLogBtn) {
+      const logId = Number(delTempLogBtn.dataset.deleteTempLog);
+      api(`api/temps/${logId}`, { method: "DELETE" })
+        .then(async () => {
+          await refreshTasksAndNotifs();
+          showToast("Entry removed");
+        })
+        .catch((err) => showToast(err.message));
     }
   });
 
@@ -1529,6 +1945,110 @@ function initEvents() {
         });
         if (input) input.value = "";
         await refreshTasksAndNotifs();
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
+    const addKidForm = e.target.closest("#addKidForm");
+    if (addKidForm) {
+      e.preventDefault();
+      const name = el("newKidName").value.trim();
+      const notes = el("newKidNotes").value.trim();
+      if (!name) return;
+      try {
+        const res = await api("api/kids", {
+          method: "POST",
+          body: JSON.stringify({ name, notes }),
+        });
+        state.selectedKidId = res.kid ? res.kid.id : null;
+        state.openMedForm = null;
+        await refreshTasksAndNotifs();
+        showToast(`Added ${name}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
+    const editKidForm = e.target.closest("#editKidForm");
+    if (editKidForm) {
+      e.preventDefault();
+      const kidId = Number(editKidForm.dataset.kidId);
+      const name = el("editKidName").value.trim();
+      const notes = el("editKidNotes").value.trim();
+      if (!name) return;
+      try {
+        await api(`api/kids/${kidId}`, {
+          method: "PATCH",
+          body: JSON.stringify({ name, notes }),
+        });
+        state.openMedForm = null;
+        await refreshTasksAndNotifs();
+        showToast("Saved");
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
+    const logMedForm = e.target.closest("#logMedForm");
+    if (logMedForm) {
+      e.preventDefault();
+      const kidId = Number(logMedForm.dataset.kidId);
+      const medKey = logMedForm.dataset.medKey;
+      const dateVal = el("medDateInput").value;
+      const timeVal = el("medTimeInput").value;
+      const payload = {
+        kid_id: kidId,
+        med_key: medKey,
+        dose: el("medDoseInput").value.trim(),
+        given_at: dateVal && timeVal ? `${dateVal}T${timeVal}` : null,
+        notes: el("medNotesInput").value.trim(),
+        notify_when_safe: Boolean(el("medNotifySafeInput").checked),
+      };
+      if (medKey === "custom") {
+        payload.med_name = el("medCustomName").value.trim();
+        payload.min_interval_hours = Number(el("medIntervalInput").value || 4);
+        payload.max_doses_24h = Number(el("medMaxInput").value || 0);
+      }
+      try {
+        await api("api/meds", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        state.openMedForm = null;
+        el("captureInput").value = "";
+        await refreshTasksAndNotifs();
+        showToast("Dose logged");
+      } catch (err) {
+        showToast(err.message);
+      }
+      return;
+    }
+
+    const logTempForm = e.target.closest("#logTempForm");
+    if (logTempForm) {
+      e.preventDefault();
+      const kidId = Number(logTempForm.dataset.kidId);
+      const tempVal = Number(el("tempValueInput").value);
+      const dateVal = el("tempDateInput").value;
+      const timeVal = el("tempTimeInput").value;
+      try {
+        await api("api/temps", {
+          method: "POST",
+          body: JSON.stringify({
+            kid_id: kidId,
+            temp_c: tempVal,
+            measured_at: dateVal && timeVal ? `${dateVal}T${timeVal}` : null,
+            notes: el("tempNotesInput").value.trim(),
+          }),
+        });
+        state.openMedForm = null;
+        el("captureInput").value = "";
+        await refreshTasksAndNotifs();
+        showToast(tempVal >= 38.0 ? "Fever logged & partner alerted" : "Temperature logged");
       } catch (err) {
         showToast(err.message);
       }
@@ -1584,6 +2104,7 @@ function initEvents() {
     btn.addEventListener("click", () => {
       state.activeTab = btn.dataset.tab;
       state.openInlinePanel = null;
+      state.openMedForm = null;
       updateTabsUI();
       renderTimeline();
     });
