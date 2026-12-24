@@ -1,5 +1,5 @@
 name: "Sorted"
-version: "0.1.4"
+version: "0.1.5"
 slug: "sorted"
 description: "Handld-style family task handoff and mental-load organizer with voice capture and actionable notifications"
 url: "https://github.com/dawnofwar911/home_automations/tree/main/sorted"
@@ -10,6 +10,7 @@ arch:
 startup: application
 boot: auto
 homeassistant_api: true
+hassio_api: true
 ingress: true
 ingress_port: 8099
 panel_admin: false

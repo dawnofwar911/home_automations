@@ -165,11 +165,14 @@ async def run_reminder_loop(
     ha_client: HAClient,
     get_now_local: Callable[[], datetime],
     stop_event: asyncio.Event,
+    on_change: Callable[[], None] | None = None,
 ) -> None:
     """Background loop checking reminders every 60 seconds."""
     while not stop_event.is_set():
         try:
-            await check_and_send_reminders(db, ha_client, get_now_local())
+            counts = await check_and_send_reminders(db, ha_client, get_now_local())
+            if on_change is not None and any(counts.values()):
+                on_change()
         except asyncio.CancelledError:
             raise
         except Exception as exc:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 from datetime import datetime
 from pathlib import Path
@@ -28,6 +29,25 @@ SESSION_KEY = web.AppKey("http_session", aiohttp.ClientSession)
 TZ_KEY = web.AppKey("tz_name", str)
 STOP_KEY = web.AppKey("stop_event", asyncio.Event)
 TASKS_KEY = web.AppKey("bg_tasks", list)
+SUBSCRIBERS_KEY = web.AppKey("sse_subscribers", set)
+
+
+def broadcast_change(app: web.Application, reason: str = "update") -> None:
+    """Push a lightweight refresh event to all connected SSE clients."""
+    subscribers: set[asyncio.Queue[str | None]] = app.get(SUBSCRIBERS_KEY, set())
+    if not subscribers:
+        return
+    payload = json.dumps({"type": "refresh", "reason": reason})
+    for queue in list(subscribers):
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            queue.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
 
 
 def _get_now_local(app: web.Application) -> datetime:
@@ -170,6 +190,7 @@ async def handle_create_task(request: web.Request) -> web.Response:
     if assigned_to != created_by:
         await ha.send_task_handoff(db, task, assignee, creator)
 
+    broadcast_change(request.app, "task_created")
     return web.json_response({"task": task}, status=201)
 
 
@@ -256,6 +277,7 @@ async def handle_update_task(request: web.Request) -> web.Response:
         if other_parent:
             await ha.send_task_updated(db, task, other_parent, current, changed_fields)
 
+    broadcast_change(request.app, "task_updated")
     return web.json_response({"task": task})
 
 
@@ -327,6 +349,11 @@ async def handle_task_action(request: web.Request) -> web.Response:
         recipient_id = task["assigned_to"] if actor["id"] == task["created_by"] else task["created_by"]
         recipient = db.get_member(recipient_id)
         if recipient:
+            notif_actions = (
+                [{"action": f"SORTED_APPROVE_RESCHEDULE_{task['id']}", "title": "Approve new time"}]
+                if action == "propose_reschedule"
+                else None
+            )
             await ha.send_status_update(
                 db,
                 task,
@@ -334,8 +361,10 @@ async def handle_task_action(request: web.Request) -> web.Response:
                 actor,
                 verb_map[action],
                 note=note,
+                actions=notif_actions,
             )
 
+    broadcast_change(request.app, f"task_{action}")
     return web.json_response({"task": task})
 
 
@@ -367,6 +396,7 @@ async def handle_delete_task(request: web.Request) -> web.Response:
     db.delete_task(task_id)
     if existing["status"] != "done" and is_shared and current and assignee:
         await ha.send_status_update(db, existing, assignee, current, "deleted")
+    broadcast_change(request.app, "task_deleted")
     return web.json_response({"deleted": True})
 
 
@@ -417,6 +447,7 @@ async def handle_create_member(request: web.Request) -> web.Response:
         )
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
+    broadcast_change(request.app, "member_created")
     return web.json_response({"member": member}, status=201)
 
 
@@ -430,6 +461,7 @@ async def handle_update_member(request: web.Request) -> web.Response:
         return web.json_response({"error": str(exc)}, status=400)
     if not member:
         return web.json_response({"error": "Member not found."}, status=404)
+    broadcast_change(request.app, "member_updated")
     return web.json_response({"member": member})
 
 
@@ -438,6 +470,7 @@ async def handle_delete_member(request: web.Request) -> web.Response:
     member_id = int(request.match_info["id"])
     if not db.delete_member(member_id):
         return web.json_response({"error": "Member not found."}, status=404)
+    broadcast_change(request.app, "member_deleted")
     return web.json_response({"deleted": True})
 
 
@@ -492,6 +525,40 @@ async def handle_update_gemini_settings(request: web.Request) -> web.Response:
     )
 
 
+async def handle_events(request: web.Request) -> web.StreamResponse:
+    """Server-Sent Events stream pushing instant refresh hints to connected phones."""
+    subscribers: set[asyncio.Queue[str | None]] = request.app[SUBSCRIBERS_KEY]
+    queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=16)
+    subscribers.add(queue)
+
+    resp = web.StreamResponse(
+        status=200,
+        headers={
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+    await resp.prepare(request)
+    try:
+        await resp.write(b": connected\n\n")
+        while True:
+            try:
+                payload = await asyncio.wait_for(queue.get(), timeout=25)
+            except asyncio.TimeoutError:
+                await resp.write(b": ping\n\n")
+                continue
+            if payload is None:
+                break
+            await resp.write(f"data: {payload}\n\n".encode("utf-8"))
+    except (ConnectionResetError, asyncio.CancelledError, RuntimeError):
+        pass
+    finally:
+        subscribers.discard(queue)
+    return resp
+
+
 async def handle_dev_notification_action(request: web.Request) -> web.Response:
     db = request.app[DB_KEY]
     ha = request.app[HA_KEY]
@@ -503,16 +570,29 @@ async def handle_dev_notification_action(request: web.Request) -> web.Response:
     if not match:
         return web.json_response({"error": "Invalid notification action."}, status=400)
 
+    verb_key = match.group(1)
     task = db.get_task(int(match.group(2)))
     if not task:
         return web.json_response({"error": "Task not found."}, status=404)
 
     current = _resolve_current_member(request, db, db.list_members())
-    if current and task["assigned_to"] != current["id"]:
-        return web.json_response(
-            {"error": "Only the assigned parent can act on this notification."},
-            status=403,
-        )
+    if current:
+        if verb_key == "APPROVE_RESCHEDULE":
+            if task.get("proposed_by") is not None and current["id"] == task["proposed_by"]:
+                return web.json_response(
+                    {"error": "The other parent needs to approve your suggested time."},
+                    status=403,
+                )
+            if current["id"] not in (task["created_by"], task["assigned_to"]):
+                return web.json_response(
+                    {"error": "Only a parent on this task can approve the new time."},
+                    status=403,
+                )
+        elif task["assigned_to"] != current["id"]:
+            return web.json_response(
+                {"error": "Only the assigned parent can act on this notification."},
+                status=403,
+            )
 
     try:
         updated = await ha.handle_notification_action(
@@ -532,6 +612,7 @@ async def handle_dev_notification_action(request: web.Request) -> web.Response:
             db.mark_notification_handled(int(log_id))
         except (ValueError, TypeError):
             pass
+    broadcast_change(request.app, "notification_action")
     return web.json_response({"task": updated})
 
 
@@ -546,8 +627,10 @@ async def _on_startup(app: web.Application) -> None:
     session = aiohttp.ClientSession()
     app[SESSION_KEY] = session
     ha.set_session(session)
+    ha.set_on_change(lambda: broadcast_change(app, "ha_event"))
 
     if config.is_ha_mode:
+        await ha.resolve_panel_path()
         await ha.auto_sync_members_if_empty(db)
         if not app.get(TZ_KEY):
             ha_tz = await ha.get_ha_timezone()
@@ -573,7 +656,13 @@ async def _on_startup(app: web.Application) -> None:
         )
     bg_tasks.append(
         asyncio.create_task(
-            run_reminder_loop(db, ha, lambda: _get_now_local(app), stop_event)
+            run_reminder_loop(
+                db,
+                ha,
+                lambda: _get_now_local(app),
+                stop_event,
+                on_change=lambda: broadcast_change(app, "reminder"),
+            )
         )
     )
     app[TASKS_KEY] = bg_tasks
@@ -583,6 +672,12 @@ async def _on_cleanup(app: web.Application) -> None:
     stop_event = app.get(STOP_KEY)
     if stop_event is not None:
         stop_event.set()
+
+    for queue in list(app.get(SUBSCRIBERS_KEY, set())):
+        try:
+            queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
 
     for task in app.get(TASKS_KEY, []):
         task.cancel()
@@ -611,11 +706,13 @@ def create_app(
     app[DB_KEY] = Database(db_path or cfg.db_path)
     app[HA_KEY] = HAClient(cfg)
     app[TZ_KEY] = cfg.timezone
+    app[SUBSCRIBERS_KEY] = set()
 
     app.router.add_get("/", handle_index)
     app.router.add_static("/static", STATIC_DIR)
 
     app.router.add_get("/api/bootstrap", handle_bootstrap)
+    app.router.add_get("/api/events", handle_events)
     app.router.add_get("/api/tasks", handle_list_tasks)
     app.router.add_post("/api/tasks", handle_create_task)
     app.router.add_patch("/api/tasks/{id:\\d+}", handle_update_task)

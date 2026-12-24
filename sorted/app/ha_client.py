@@ -18,8 +18,9 @@ from .llm import _fallback_parse, parse_capture
 logger = logging.getLogger("sorted.ha")
 
 SUPERVISOR_API_BASE = "http://supervisor/core/api"
+SUPERVISOR_ADDON_INFO_URL = "http://supervisor/addons/self/info"
 SUPERVISOR_WS_URL = "ws://supervisor/core/websocket"
-ACTION_RE = re.compile(r"^SORTED_(ACCEPT|DONE|DECLINE|RESCHEDULE)_(\d+)$")
+ACTION_RE = re.compile(r"^SORTED_(ACCEPT|DONE|DECLINE|RESCHEDULE|APPROVE_RESCHEDULE)_(\d+)$")
 
 
 def _format_due_brief(due_at: str | None, all_day: bool) -> str:
@@ -39,9 +40,43 @@ class HAClient:
     def __init__(self, config: AppConfig, session: aiohttp.ClientSession | None = None) -> None:
         self.config = config
         self._session = session
+        self.panel_path: str = ""
+        self._on_change: Callable[[], None] | None = None
 
     def set_session(self, session: aiohttp.ClientSession) -> None:
         self._session = session
+
+    def set_on_change(self, callback: Callable[[], None] | None) -> None:
+        self._on_change = callback
+
+    def _notify_change(self) -> None:
+        if self._on_change is not None:
+            try:
+                self._on_change()
+            except Exception:
+                logger.exception("on_change callback failed")
+
+    async def resolve_panel_path(self) -> str:
+        """Discover this add-on's Ingress sidebar path (e.g. /abc12345_sorted) from Supervisor."""
+        if not self.is_ha_mode or not self._session:
+            return self.panel_path
+        try:
+            async with self._session.get(
+                SUPERVISOR_ADDON_INFO_URL,
+                headers=self._headers(),
+                timeout=aiohttp.ClientTimeout(total=10),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    slug = str((data.get("data") or {}).get("slug") or "").strip()
+                    if slug:
+                        self.panel_path = f"/{slug}"
+                        logger.info("Resolved Sorted panel path for notifications: %s", self.panel_path)
+                else:
+                    logger.warning("Failed to fetch add-on self info: HTTP %s", resp.status)
+        except Exception as exc:
+            logger.warning("Could not resolve add-on panel path: %s", exc)
+        return self.panel_path
 
     @property
     def is_ha_mode(self) -> bool:
@@ -213,13 +248,15 @@ class HAClient:
             "title": title,
             "message": message,
         }
-        data_block: dict[str, Any] = {}
+        data_block: dict[str, Any] = {"group": "sorted"}
+        if self.panel_path:
+            data_block["clickAction"] = self.panel_path
+            data_block["url"] = self.panel_path
         if actions:
             data_block["actions"] = actions
         if tag:
             data_block["tag"] = tag
-        if data_block:
-            payload["data"] = data_block
+        payload["data"] = data_block
 
         url = f"{SUPERVISOR_API_BASE}/services/notify/{service_name}"
         try:
@@ -317,8 +354,9 @@ class HAClient:
         actor: dict[str, Any],
         verb: str,
         note: str = "",
+        actions: list[dict[str, str]] | None = None,
     ) -> dict[str, Any] | None:
-        if not self.config.notify_on_status_change:
+        if not self.config.notify_on_status_change and not actions:
             return None
         if recipient["id"] == actor["id"]:
             return None
@@ -332,8 +370,8 @@ class HAClient:
             kind="status_update",
             title="Sorted update",
             message=msg,
-            actions=[],
-            tag=f"sorted-task-{task['id']}",
+            actions=actions or [],
+            tag=f"sorted-task-{task['id']}-update" if not actions else f"sorted-task-{task['id']}",
         )
 
     async def send_reminder(
@@ -374,7 +412,7 @@ class HAClient:
         note: str = "",
         now_local: datetime | None = None,
     ) -> dict[str, Any] | None:
-        """Handle SORTED_(ACCEPT|DONE|DECLINE|RESCHEDULE)_<task_id> from HA WS or dev UI."""
+        """Handle SORTED_(ACCEPT|DONE|DECLINE|RESCHEDULE|APPROVE_RESCHEDULE)_<task_id>."""
         match = ACTION_RE.match((action_str or "").strip())
         if not match:
             return None
@@ -387,7 +425,33 @@ class HAClient:
             return None
 
         clean_note = (note or "").strip()
-        if verb_key == "RESCHEDULE":
+        notify_actions: list[dict[str, str]] | None = None
+        actor_member: dict[str, Any] | None = None
+        recipient_member: dict[str, Any] | None = None
+
+        if verb_key == "APPROVE_RESCHEDULE":
+            proposer_id = existing.get("proposed_by")
+            if existing["status"] != "reschedule_requested":
+                return existing
+            if proposer_id is not None:
+                actor_id = (
+                    existing["assigned_to"]
+                    if int(proposer_id) == existing["created_by"]
+                    else existing["created_by"]
+                )
+                recipient_id = int(proposer_id)
+            else:
+                actor_id = existing["created_by"]
+                recipient_id = existing["assigned_to"]
+            updated = db.apply_task_action(
+                task_id,
+                "accept_reschedule",
+                actor_id=actor_id,
+            )
+            human_verb = "approved the new time for"
+            actor_member = db.get_member(actor_id)
+            recipient_member = db.get_member(recipient_id)
+        elif verb_key == "RESCHEDULE":
             target_due = (proposed_due_at or "").strip()
             clean_reply = (reply_text or "").strip()
             if not target_due:
@@ -425,6 +489,9 @@ class HAClient:
                 actor_id=existing["assigned_to"],
             )
             human_verb = "suggested a new time for"
+            notify_actions = [
+                {"action": f"SORTED_APPROVE_RESCHEDULE_{task_id}", "title": "Approve new time"}
+            ]
         else:
             action_map = {
                 "ACCEPT": ("accept", "accepted"),
@@ -443,17 +510,23 @@ class HAClient:
             return None
 
         db.mark_task_notifications_handled(task_id)
-        creator = db.get_member(updated["created_by"])
-        assignee = db.get_member(updated["assigned_to"])
-        if creator and assignee:
+        if actor_member is None:
+            actor_member = db.get_member(updated["assigned_to"])
+        if recipient_member is None:
+            recipient_member = db.get_member(updated["created_by"])
+        if actor_member:
+            await self.clear_task_notification(actor_member, task_id)
+        if recipient_member and actor_member:
             await self.send_status_update(
                 db,
                 updated,
-                creator,
-                assignee,
+                recipient_member,
+                actor_member,
                 human_verb,
                 note=clean_note if verb_key == "RESCHEDULE" else "",
+                actions=notify_actions,
             )
+        self._notify_change()
         return updated
 
     async def handle_assist_capture(
@@ -533,6 +606,7 @@ class HAClient:
             actions=[],
             tag=f"sorted-assist-{task['id']}",
         )
+        self._notify_change()
         return task
 
     async def run_websocket_listener(
@@ -591,6 +665,13 @@ class HAClient:
                         elif msg_type == "auth_invalid":
                             logger.error("HA WebSocket authentication failed: %s", data.get("message"))
                             return
+                        elif msg_type == "result":
+                            if not data.get("success"):
+                                logger.warning(
+                                    "HA WebSocket subscription %s failed: %s",
+                                    data.get("id"),
+                                    data.get("error"),
+                                )
                         elif msg_type == "event":
                             event_obj = data.get("event") or {}
                             event_type = event_obj.get("event_type")
@@ -614,7 +695,7 @@ class HAClient:
                                 continue
 
                             action_str = str(event_data.get("action") or "")
-                            reply_text = str(event_data.get("reply_text") or "")
+                            reply_text = str(event_data.get("reply_text") or event_data.get("text") or "")
                             if action_str.startswith("SORTED_"):
                                 logger.info("Received HA notification action: %s", action_str)
                                 try:

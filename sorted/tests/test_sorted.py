@@ -770,6 +770,137 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         finally:
             db.close()
 
+    async def test_notification_payload_includes_panel_click_action_and_url(self) -> None:
+        class _MockGetResp:
+            def __init__(self, status: int, payload: dict) -> None:
+                self.status = status
+                self._payload = payload
+
+            async def json(self) -> dict:
+                return self._payload
+
+            async def text(self) -> str:
+                return json.dumps(self._payload)
+
+            async def __aenter__(self) -> _MockGetResp:
+                return self
+
+            async def __aexit__(self, *_args: object) -> None:
+                return None
+
+        class _MockHaSession:
+            def __init__(self) -> None:
+                self.posts: list[dict] = []
+
+            def get(self, url: str, headers: dict, timeout: object = None) -> _MockGetResp:
+                return _MockGetResp(200, {"data": {"slug": "abc12345_sorted"}})
+
+            def post(self, url: str, headers: dict, json: dict, timeout: object = None) -> _MockGetResp:
+                self.posts.append({"url": url, "json": json})
+                return _MockGetResp(200, {})
+
+        ha_cfg = AppConfig(supervisor_token="fake-token")
+        mock_session = _MockHaSession()
+        ha = HAClient(ha_cfg, session=mock_session)  # type: ignore[arg-type]
+        path = await ha.resolve_panel_path()
+        self.assertEqual(path, "/abc12345_sorted")
+
+        db = Database(self.db_path)
+        try:
+            alex = db.create_member("Alex", notify_service="mobile_app_alex_phone")
+            sam = db.create_member("Sam", notify_service="mobile_app_sam_phone")
+            task = db.create_task(
+                title="Check boiler",
+                created_by=alex["id"],
+                assigned_to=sam["id"],
+            )
+            await ha.send_task_handoff(db, task, sam, alex)
+        finally:
+            db.close()
+
+        self.assertEqual(len(mock_session.posts), 1)
+        data_block = mock_session.posts[0]["json"]["data"]
+        self.assertEqual(data_block["clickAction"], "/abc12345_sorted")
+        self.assertEqual(data_block["url"], "/abc12345_sorted")
+        self.assertEqual(data_block["group"], "sorted")
+
+    async def test_sse_broadcast_notifies_connected_clients_on_task_change(self) -> None:
+        import asyncio
+        from app.server import SUBSCRIBERS_KEY
+
+        alex, sam = self._seed_two_parents()
+        queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=4)
+        self.app[SUBSCRIBERS_KEY].add(queue)
+        try:
+            resp = await self.client.post(
+                "/api/tasks",
+                headers={"X-Remote-User-Name": "alex"},
+                json={"title": "Sync check", "assigned_to": sam["id"]},
+            )
+            self.assertEqual(resp.status, 201)
+            msg = json.loads(queue.get_nowait())
+            self.assertEqual(msg["type"], "refresh")
+            self.assertEqual(msg["reason"], "task_created")
+            self.assertNotEqual(alex["id"], sam["id"])
+        finally:
+            self.app[SUBSCRIBERS_KEY].discard(queue)
+
+    async def test_approve_reschedule_from_notification_action(self) -> None:
+        alex, sam = self._seed_two_parents()
+        create_resp = await self.client.post(
+            "/api/tasks",
+            headers={"X-Remote-User-Name": "alex"},
+            json={
+                "title": "Take bins out",
+                "assigned_to": sam["id"],
+                "due_at": "2026-12-24T19:00",
+                "all_day": False,
+            },
+        )
+        task_id = (await create_resp.json())["task"]["id"]
+
+        # Sam proposes a new time -> Alex gets an "Approve new time" notification button
+        prop_resp = await self.client.post(
+            f"/api/tasks/{task_id}/action",
+            headers={"X-Remote-User-Name": "sam"},
+            json={"action": "propose_reschedule", "proposed_due_at": "2026-12-24T21:00"},
+        )
+        self.assertEqual(prop_resp.status, 200)
+        notifs = (await (await self.client.get("/api/notifications")).json())["notifications"]
+        approve_notif = next(
+            n
+            for n in notifs
+            if n["member_id"] == alex["id"]
+            and any(a["action"] == f"SORTED_APPROVE_RESCHEDULE_{task_id}" for a in n["actions"])
+        )
+        self.assertFalse(approve_notif["handled"])
+
+        # Sam cannot approve their own reschedule via notification action
+        self_resp = await self.client.post(
+            "/api/dev/notification-action",
+            headers={"X-Remote-User-Name": "sam"},
+            json={"action": f"SORTED_APPROVE_RESCHEDULE_{task_id}"},
+        )
+        self.assertEqual(self_resp.status, 403)
+
+        # Alex approves directly from the notification
+        ok_resp = await self.client.post(
+            "/api/dev/notification-action",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"action": f"SORTED_APPROVE_RESCHEDULE_{task_id}"},
+        )
+        self.assertEqual(ok_resp.status, 200)
+        task = (await ok_resp.json())["task"]
+        self.assertEqual(task["status"], "accepted")
+        self.assertEqual(task["due_at"], "2026-12-24T21:00")
+
+        # Approval notification is now reconciled as handled / Accepted
+        notifs = (await (await self.client.get("/api/notifications")).json())["notifications"]
+        updated_notif = next(n for n in notifs if n["id"] == approve_notif["id"])
+        self.assertTrue(updated_notif["handled"])
+        self.assertEqual(updated_notif["actions"], [])
+        self.assertEqual(updated_notif["resolved_label"], "Accepted")
+
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")

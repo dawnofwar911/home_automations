@@ -12,7 +12,9 @@ from typing import Any
 VALID_STATUSES = frozenset(
     {"pending", "accepted", "reschedule_requested", "declined", "done"}
 )
-_ACTION_TASK_ID_RE = re.compile(r"^SORTED_(?:ACCEPT|DONE|DECLINE|RESCHEDULE)_(\d+)$")
+_ACTION_TASK_ID_RE = re.compile(
+    r"^SORTED_(?:ACCEPT|DONE|DECLINE|RESCHEDULE|APPROVE_RESCHEDULE)_(\d+)$"
+)
 _REMINDER_KINDS = frozenset({"reminder", "evening_reminder", "hour_reminder"})
 _STATUS_BADGE_LABELS = {
     "accepted": "Accepted",
@@ -742,7 +744,11 @@ class Database:
                 continue
             tid = item["task_id"]
             kind = item["kind"]
-            if kind != "handoff" and kind not in _REMINDER_KINDS:
+            has_approve_action = any(
+                str(a.get("action") or "").startswith("SORTED_APPROVE_RESCHEDULE_")
+                for a in item["actions"]
+            )
+            if kind != "handoff" and kind not in _REMINDER_KINDS and not has_approve_action:
                 continue
 
             if tid is None:
@@ -755,6 +761,13 @@ class Database:
                 continue
 
             status = task_info["status"]
+            if has_approve_action:
+                if status != "reschedule_requested":
+                    item["handled"] = True
+                    item["actions"] = []
+                    item["resolved_label"] = _STATUS_BADGE_LABELS.get(status, "Handled")
+                continue
+
             if task_info["assigned_to"] != item["member_id"]:
                 item["handled"] = True
                 item["actions"] = []

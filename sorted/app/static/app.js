@@ -39,6 +39,10 @@ const state = {
   audioChunks: [],
   isRecording: false,
   toastTimer: null,
+  eventSource: null,
+  pendingRefresh: false,
+  isRefreshing: false,
+  refreshTimer: null,
 };
 
 const el = (id) => document.getElementById(id);
@@ -207,15 +211,77 @@ async function loadBootstrap() {
 }
 
 async function refreshTasksAndNotifs() {
-  const [tasksData, notifData] = await Promise.all([
-    api("api/tasks"),
-    api("api/notifications?limit=30"),
-  ]);
-  state.tasks = tasksData.tasks || [];
-  state.notifications = notifData.notifications || [];
-  renderHeader();
-  renderTimeline();
-  renderNotifications();
+  if (state.isRefreshing) {
+    state.pendingRefresh = true;
+    return;
+  }
+  state.isRefreshing = true;
+  try {
+    const [tasksData, notifData] = await Promise.all([
+      api("api/tasks"),
+      api("api/notifications?limit=30"),
+    ]);
+    state.tasks = tasksData.tasks || [];
+    state.notifications = notifData.notifications || [];
+    renderHeader();
+    renderTimeline();
+    renderNotifications();
+  } catch {
+    // quiet retry on next live event / focus / poll
+  } finally {
+    state.isRefreshing = false;
+  }
+}
+
+function isUserEditing() {
+  return Boolean(
+    state.openInlinePanel ||
+      state.openNotifReschedule ||
+      !el("settingsBackdrop").hidden ||
+      !el("confirmCard").hidden
+  );
+}
+
+function scheduleSafeRefresh() {
+  if (isUserEditing()) {
+    state.pendingRefresh = true;
+    return;
+  }
+  clearTimeout(state.refreshTimer);
+  state.refreshTimer = setTimeout(() => {
+    state.pendingRefresh = false;
+    refreshTasksAndNotifs();
+  }, 150);
+}
+
+function flushPendingRefresh() {
+  if (state.pendingRefresh && !isUserEditing()) {
+    state.pendingRefresh = false;
+    refreshTasksAndNotifs();
+  }
+}
+
+function connectLiveEvents() {
+  if (typeof EventSource === "undefined") return;
+  if (state.eventSource) {
+    state.eventSource.close();
+    state.eventSource = null;
+  }
+  try {
+    const es = new EventSource("api/events");
+    es.onmessage = () => {
+      scheduleSafeRefresh();
+    };
+    es.onerror = () => {
+      // Browser auto-reconnects; refresh when back online
+      if (es.readyState === EventSource.CLOSED) {
+        state.eventSource = null;
+      }
+    };
+    state.eventSource = es;
+  } catch {
+    // fallback polling still keeps UI synced
+  }
 }
 
 function getMyNotifications() {
@@ -1329,17 +1395,27 @@ function initEvents() {
   });
   el("closeNotifBtn").addEventListener("click", () => {
     el("notifBackdrop").hidden = true;
+    state.openNotifReschedule = null;
+    flushPendingRefresh();
   });
   el("notifBackdrop").addEventListener("click", (e) => {
-    if (e.target === el("notifBackdrop")) el("notifBackdrop").hidden = true;
+    if (e.target === el("notifBackdrop")) {
+      el("notifBackdrop").hidden = true;
+      state.openNotifReschedule = null;
+      flushPendingRefresh();
+    }
   });
 
   el("settingsBtn").addEventListener("click", openSettingsModal);
   el("closeSettingsBtn").addEventListener("click", () => {
     el("settingsBackdrop").hidden = true;
+    flushPendingRefresh();
   });
   el("settingsBackdrop").addEventListener("click", (e) => {
-    if (e.target === el("settingsBackdrop")) el("settingsBackdrop").hidden = true;
+    if (e.target === el("settingsBackdrop")) {
+      el("settingsBackdrop").hidden = true;
+      flushPendingRefresh();
+    }
   });
 
   el("geminiSettingsForm").addEventListener("submit", async (e) => {
@@ -1406,4 +1482,25 @@ function initEvents() {
 }
 
 initEvents();
-loadBootstrap();
+loadBootstrap().then(() => {
+  connectLiveEvents();
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) {
+    scheduleSafeRefresh();
+    if (!state.eventSource || state.eventSource.readyState === EventSource.CLOSED) {
+      connectLiveEvents();
+    }
+  }
+});
+
+window.addEventListener("focus", () => {
+  scheduleSafeRefresh();
+});
+
+setInterval(() => {
+  if (!document.hidden) {
+    scheduleSafeRefresh();
+  }
+}, 20000);
