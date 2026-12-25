@@ -660,6 +660,17 @@ class Database:
                 updates.append("reminded_hour = 0")
                 updates.append("completed_at = NULL")
 
+        if (
+            not was_reassigned
+            and not existing["due_at"]
+            and "due_at" in fields
+            and fields.get("due_at")
+            and existing["status"] == "pending"
+            and actor_id is not None
+            and actor_id == existing["assigned_to"]
+        ):
+            updates.append("status = 'accepted'")
+
         title_needs_reconfirm = False
         if (
             not was_reassigned
@@ -778,7 +789,15 @@ class Database:
             clean_proposed = (proposed_due_at or "").strip()
             if not clean_proposed:
                 raise ValueError("A proposed date/time is required.")
-            if existing["created_by"] == existing["assigned_to"]:
+            is_direct_set = (
+                existing["created_by"] == existing["assigned_to"]
+                or (
+                    not existing["due_at"]
+                    and actor_id is not None
+                    and int(actor_id) == existing["assigned_to"]
+                )
+            )
+            if is_direct_set:
                 is_all_day = 1 if len(clean_proposed) == 10 else 0
                 self._conn.execute(
                     """

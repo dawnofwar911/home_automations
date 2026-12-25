@@ -1617,6 +1617,75 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         finally:
             db.close()
 
+    async def test_assignee_can_set_time_on_anytime_shared_task_directly_and_notifies_creator(self) -> None:
+        alex, sam = self._seed_two_parents()
+
+        # 1. Alex creates an Anytime task for Sam (pending, due_at=None)
+        create_resp = await self.client.post(
+            "/api/tasks",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"title": "Sort out loft boxes", "assigned_to": sam["id"]},
+        )
+        self.assertEqual(create_resp.status, 201)
+        task_id = (await create_resp.json())["task"]["id"]
+
+        # 2. Sam sets a time directly via propose_reschedule -> accepted immediately, Alex notified without approval button
+        set_resp = await self.client.post(
+            f"/api/tasks/{task_id}/action",
+            headers={"X-Remote-User-Name": "sam"},
+            json={"action": "propose_reschedule", "proposed_due_at": "2026-12-26T10:00"},
+        )
+        self.assertEqual(set_resp.status, 200)
+        task = (await set_resp.json())["task"]
+        self.assertEqual(task["status"], "accepted")
+        self.assertEqual(task["due_at"], "2026-12-26T10:00")
+        self.assertIsNone(task["proposed_due_at"])
+
+        notifs = (await (await self.client.get("/api/notifications")).json())["notifications"]
+        set_notif = next(n for n in notifs if n["kind"] == "status_update" and n["task_id"] == task_id)
+        self.assertEqual(set_notif["member_id"], alex["id"])
+        self.assertIn("set a time for", set_notif["message"].lower())
+        self.assertIn("2026-12-26 at 10:00", set_notif["message"])
+        self.assertEqual(set_notif["actions"], [])
+
+        # 3. Now that due_at IS set, another reschedule by Sam requires Alex's approval
+        resched_resp = await self.client.post(
+            f"/api/tasks/{task_id}/action",
+            headers={"X-Remote-User-Name": "sam"},
+            json={"action": "propose_reschedule", "proposed_due_at": "2026-12-26T15:00"},
+        )
+        self.assertEqual(resched_resp.status, 200)
+        self.assertEqual((await resched_resp.json())["task"]["status"], "reschedule_requested")
+
+        # 4. On a second Anytime task for Sam, Sam can set time via Edit (PATCH) while Alex (creator) cannot bypass Reschedule
+        create_resp2 = await self.client.post(
+            "/api/tasks",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"title": "Book car service", "assigned_to": sam["id"]},
+        )
+        task_id2 = (await create_resp2.json())["task"]["id"]
+
+        blocked_creator = await self.client.patch(
+            f"/api/tasks/{task_id2}",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"due_at": "2026-12-27T09:00"},
+        )
+        self.assertEqual(blocked_creator.status, 400)
+
+        sam_edit = await self.client.patch(
+            f"/api/tasks/{task_id2}",
+            headers={"X-Remote-User-Name": "sam"},
+            json={"due_at": "2026-12-27T09:00", "all_day": False},
+        )
+        self.assertEqual(sam_edit.status, 200)
+        edited = (await sam_edit.json())["task"]
+        self.assertEqual(edited["status"], "accepted")
+        self.assertEqual(edited["due_at"], "2026-12-27T09:00")
+
+        notifs2 = (await (await self.client.get("/api/notifications")).json())["notifications"]
+        upd = next(n for n in notifs2 if n["kind"] == "task_updated" and n["task_id"] == task_id2)
+        self.assertEqual(upd["member_id"], alex["id"])
+
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
         app_js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")

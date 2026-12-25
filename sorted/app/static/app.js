@@ -1131,6 +1131,8 @@ function renderTaskCard(task) {
     statusCallout = `<div class="task-decline-note"><strong>${escapeHtml(task.assigned_to_name)} can't do this one</strong>${task.status_note ? ` — "${escapeHtml(task.status_note)}"` : ""}</div>`;
   }
 
+  const canSetAnytimeDirect = !task.due_at && (!isShared || isAssignee);
+
   const actions = [];
   if (isDone) {
     actions.push(`<button class="btn btn-secondary btn-sm" data-task-action="reopen" data-task-id="${task.id}">Reopen</button>`);
@@ -1145,7 +1147,7 @@ function renderTaskCard(task) {
     if (isAssignee) {
       actions.push(`<button class="btn btn-primary btn-sm" data-task-action="done" data-task-id="${task.id}">Done</button>`);
     }
-    actions.push(`<button class="btn btn-warn btn-sm" data-open-panel="reschedule" data-task-id="${task.id}">Reschedule</button>`);
+    actions.push(`<button class="btn btn-warn btn-sm" data-open-panel="reschedule" data-task-id="${task.id}">${canSetAnytimeDirect ? "Set time" : "Reschedule"}</button>`);
     if (isAssignee && task.status !== "declined") {
       actions.push(`<button class="btn btn-danger btn-sm" data-open-panel="decline" data-task-id="${task.id}">Can't do it</button>`);
     }
@@ -1174,9 +1176,10 @@ function renderTaskCard(task) {
         !isShared || isCreator
           ? `<label class="field"><span>Who’s handling it?</span><select id="editAssignee_${task.id}">${memberOptions}</select></label>`
           : "";
-      const scheduleFields = isShared
-        ? `<div class="capture-hint">Date &amp; time changes on shared tasks go through <strong>Reschedule</strong>.</div>`
-        : `<div class="field-row">
+      const scheduleFields =
+        isShared && !canSetAnytimeDirect
+          ? `<div class="capture-hint">Date &amp; time changes on shared tasks go through <strong>Reschedule</strong>.</div>`
+          : `<div class="field-row">
             <label class="field"><span>Date</span><input type="date" id="editDate_${task.id}" value="${escapeHtml(defDate)}"></label>
             <label class="field" id="editTimeField_${task.id}" ${isAllDay ? "hidden" : ""}><span>Time</span><input type="time" id="editTime_${task.id}" value="${escapeHtml(defTime)}"></label>
           </div>
@@ -1225,7 +1228,7 @@ function renderTaskCard(task) {
           <label class="field"><span>Note (optional)</span><input type="text" id="reschedNote_${task.id}" placeholder="e.g. Back late from work"></label>
           <div class="confirm-actions">
             <button class="btn btn-ghost btn-sm" data-close-panel="1">Cancel</button>
-            <button class="btn btn-primary btn-sm" data-submit-reschedule="${task.id}">Suggest time</button>
+            <button class="btn btn-primary btn-sm" data-submit-reschedule="${task.id}">${canSetAnytimeDirect ? "Set time" : "Suggest time"}</button>
           </div>
         </div>`;
     } else if (state.openInlinePanel.type === "decline") {
@@ -1938,6 +1941,7 @@ function initEvents() {
       }
       const taskObj = state.tasks.find((t) => t.id === taskId);
       const isSelf = taskObj && taskObj.created_by === taskObj.assigned_to;
+      const isDirectAnytime = taskObj && !taskObj.due_at && state.currentMember && taskObj.assigned_to === state.currentMember.id;
       quickSnoozeBtn.disabled = true;
       api(`api/tasks/${taskId}/action`, {
         method: "POST",
@@ -1950,7 +1954,7 @@ function initEvents() {
         .then(async () => {
           state.openInlinePanel = null;
           await refreshTasksAndNotifs();
-          showToast(isSelf ? "Snoozed" : "Suggested a new time");
+          showToast(isDirectAnytime ? "Time set" : isSelf ? "Snoozed" : "Suggested a new time");
         })
         .catch((err) => {
           showToast(err.message);
@@ -1970,6 +1974,9 @@ function initEvents() {
         return;
       }
       const proposed = timeVal ? `${dateVal}T${timeVal}` : dateVal;
+      const taskObj = state.tasks.find((t) => t.id === taskId);
+      const isSelf = taskObj && taskObj.created_by === taskObj.assigned_to;
+      const isDirectAnytime = taskObj && !taskObj.due_at && state.currentMember && taskObj.assigned_to === state.currentMember.id;
       api(`api/tasks/${taskId}/action`, {
         method: "POST",
         body: JSON.stringify({
@@ -1981,7 +1988,7 @@ function initEvents() {
         .then(async () => {
           state.openInlinePanel = null;
           await refreshTasksAndNotifs();
-          showToast("Suggested a new time");
+          showToast(isDirectAnytime ? "Time set" : isSelf ? "Snoozed" : "Suggested a new time");
         })
         .catch((err) => showToast(err.message));
       return;

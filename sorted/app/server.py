@@ -266,15 +266,18 @@ async def handle_update_task(request: web.Request) -> web.Response:
         return web.json_response({"error": "Task not found."}, status=404)
 
     is_shared = existing["created_by"] != existing["assigned_to"]
+    can_set_anytime_direct = bool(
+        not existing["due_at"] and current and current["id"] == existing["assigned_to"]
+    )
     if is_shared and existing["status"] != "done" and current:
-        if "due_at" in body:
+        if "due_at" in body and not can_set_anytime_direct:
             req_due = str(body["due_at"]).strip() if body["due_at"] else None
             if req_due != existing["due_at"]:
                 return web.json_response(
                     {"error": "Use Reschedule to suggest a new date or time on a shared task."},
                     status=400,
                 )
-        if "all_day" in body and bool(body["all_day"]) != existing["all_day"]:
+        if "all_day" in body and not can_set_anytime_direct and bool(body["all_day"]) != existing["all_day"]:
             return web.json_response(
                 {"error": "Use Reschedule to suggest a new date or time on a shared task."},
                 status=400,
@@ -452,13 +455,20 @@ async def handle_task_action(request: web.Request) -> web.Response:
         recipient_id = task["assigned_to"] if actor["id"] == task["created_by"] else task["created_by"]
         recipient = db.get_member(recipient_id)
         if recipient:
+            is_direct_anytime_set = (
+                action == "propose_reschedule" and task["status"] != "reschedule_requested"
+            )
+            verb_text = "set a time for" if is_direct_anytime_set else verb_map[action]
             notif_actions = (
                 [{"action": f"SORTED_APPROVE_RESCHEDULE_{task['id']}", "title": "Approve new time"}]
-                if action == "propose_reschedule"
+                if action == "propose_reschedule" and not is_direct_anytime_set
                 else None
             )
             notif_note = note
-            if action == "propose_reschedule" and task.get("proposed_due_at"):
+            if is_direct_anytime_set and task.get("due_at"):
+                due_summary = _format_due_brief(task["due_at"], bool(task.get("all_day")))
+                notif_note = f"{due_summary} — {note}" if note else due_summary
+            elif action == "propose_reschedule" and task.get("proposed_due_at"):
                 due_summary = _format_due_brief(
                     task["proposed_due_at"], len(task["proposed_due_at"]) == 10
                 )
@@ -471,7 +481,7 @@ async def handle_task_action(request: web.Request) -> web.Response:
                 task,
                 recipient,
                 actor,
-                verb_map[action],
+                verb_text,
                 note=notif_note,
                 actions=notif_actions,
             )

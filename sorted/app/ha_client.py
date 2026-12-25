@@ -569,10 +569,17 @@ class HAClient:
                 note=clean_note,
                 actor_id=existing["assigned_to"],
             )
-            human_verb = "suggested a new time for"
-            notify_actions = [
-                {"action": f"SORTED_APPROVE_RESCHEDULE_{task_id}", "title": "Approve new time"}
-            ]
+            if updated and updated["status"] == "reschedule_requested":
+                human_verb = "suggested a new time for"
+                notify_actions = [
+                    {"action": f"SORTED_APPROVE_RESCHEDULE_{task_id}", "title": "Approve new time"}
+                ]
+            else:
+                human_verb = "set a time for"
+                notify_actions = None
+                if updated and updated.get("due_at"):
+                    due_summary = _format_due_brief(updated["due_at"], bool(updated.get("all_day")))
+                    clean_note = f"{due_summary} — {clean_note}" if clean_note else due_summary
         else:
             action_map = {
                 "ACCEPT": ("accept", "accepted"),
