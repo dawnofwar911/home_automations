@@ -1213,6 +1213,11 @@ function renderTaskCard(task) {
       const defTime = task.due_at && task.due_at.includes("T") ? task.due_at.split("T")[1].slice(0, 5) : "";
       inlinePanel = `
         <div class="inline-panel">
+          <div class="med-dose-chips">
+            <button type="button" class="dose-chip" data-quick-snooze="1h" data-task-id="${task.id}">+1 hour</button>
+            <button type="button" class="dose-chip" data-quick-snooze="tonight" data-task-id="${task.id}">Tonight 20:00</button>
+            <button type="button" class="dose-chip" data-quick-snooze="tomorrow" data-task-id="${task.id}">Tomorrow 09:00</button>
+          </div>
           <div class="field-row">
             <label class="field"><span>New date</span><input type="date" id="reschedDate_${task.id}" value="${escapeHtml(defDate)}"></label>
             <label class="field"><span>New time (optional)</span><input type="time" id="reschedTime_${task.id}" value="${escapeHtml(defTime)}"></label>
@@ -1915,6 +1920,45 @@ function initEvents() {
       return;
     }
 
+    const quickSnoozeBtn = e.target.closest("[data-quick-snooze]");
+    if (quickSnoozeBtn) {
+      const taskId = Number(quickSnoozeBtn.dataset.taskId);
+      const preset = quickSnoozeBtn.dataset.quickSnooze;
+      const pad = (n) => String(n).padStart(2, "0");
+      let proposed = "";
+      if (preset === "1h") {
+        const dt = new Date(Date.now() + 60 * 60 * 1000);
+        proposed = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}T${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+      } else if (preset === "tonight") {
+        const now = new Date();
+        const targetDate = now.getHours() < 20 ? todayLocalIso() : addDaysIso(todayLocalIso(), 1);
+        proposed = `${targetDate}T20:00`;
+      } else {
+        proposed = `${addDaysIso(todayLocalIso(), 1)}T09:00`;
+      }
+      const taskObj = state.tasks.find((t) => t.id === taskId);
+      const isSelf = taskObj && taskObj.created_by === taskObj.assigned_to;
+      quickSnoozeBtn.disabled = true;
+      api(`api/tasks/${taskId}/action`, {
+        method: "POST",
+        body: JSON.stringify({
+          action: "propose_reschedule",
+          proposed_due_at: proposed,
+          note: "",
+        }),
+      })
+        .then(async () => {
+          state.openInlinePanel = null;
+          await refreshTasksAndNotifs();
+          showToast(isSelf ? "Snoozed" : "Suggested a new time");
+        })
+        .catch((err) => {
+          showToast(err.message);
+          quickSnoozeBtn.disabled = false;
+        });
+      return;
+    }
+
     const reschedBtn = e.target.closest("[data-submit-reschedule]");
     if (reschedBtn) {
       const taskId = Number(reschedBtn.dataset.submitReschedule);
@@ -2088,12 +2132,19 @@ function initEvents() {
     const resetClBtn = e.target.closest("[data-reset-cl]");
     if (resetClBtn) {
       const cid = Number(resetClBtn.dataset.resetCl);
-      api(`api/checklists/${cid}/reset`, { method: "POST" })
-        .then(async () => {
-          await refreshTasksAndNotifs();
-          showToast("Checklist reset");
-        })
-        .catch((err) => showToast(err.message));
+      const cl = state.checklists.find((c) => c.id === cid);
+      if (cl) {
+        cl.items.forEach((it) => {
+          it.checked = false;
+        });
+        cl.checked_count = 0;
+        renderChecklists();
+      }
+      showToast("Checklist reset");
+      api(`api/checklists/${cid}/reset`, { method: "POST" }).catch(async (err) => {
+        showToast(err.message);
+        await refreshTasksAndNotifs();
+      });
       return;
     }
 
@@ -2394,14 +2445,33 @@ function initEvents() {
     if (clToggle) {
       const itemId = Number(clToggle.dataset.toggleClItem);
       const checked = clToggle.checked;
+      let targetList = null;
+      let targetItem = null;
+      for (const cl of state.checklists) {
+        const found = (cl.items || []).find((it) => it.id === itemId);
+        if (found) {
+          targetList = cl;
+          targetItem = found;
+          break;
+        }
+      }
+      const prevChecked = targetItem ? targetItem.checked : !checked;
+      if (targetItem && targetList) {
+        targetItem.checked = checked;
+        targetList.checked_count = targetList.items.filter((it) => it.checked).length;
+        renderChecklists();
+      }
       api(`api/checklist-items/${itemId}`, {
         method: "PATCH",
         body: JSON.stringify({ checked }),
-      })
-        .then(async () => {
-          await refreshTasksAndNotifs();
-        })
-        .catch((err) => showToast(err.message));
+      }).catch((err) => {
+        if (targetItem && targetList) {
+          targetItem.checked = prevChecked;
+          targetList.checked_count = targetList.items.filter((it) => it.checked).length;
+          renderChecklists();
+        }
+        showToast(err.message);
+      });
     }
   });
 
