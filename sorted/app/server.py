@@ -405,7 +405,11 @@ async def handle_task_action(request: web.Request) -> web.Response:
         return web.json_response({"error": "Task not found."}, status=404)
 
     is_shared = existing["created_by"] != existing["assigned_to"]
-    if actor and actor["id"] not in (existing["created_by"], existing["assigned_to"]):
+    if (
+        action != "done"
+        and actor
+        and actor["id"] not in (existing["created_by"], existing["assigned_to"])
+    ):
         return web.json_response(
             {"error": "Only a parent on this task can update it."},
             status=403,

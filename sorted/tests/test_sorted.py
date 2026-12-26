@@ -1703,7 +1703,7 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(create_resp.status, 201)
         task_id = (await create_resp.json())["task"]["id"]
 
-        # 2. Alex cannot delete, edit, reschedule, or complete Sam's personal task
+        # 2. Alex cannot delete, edit, or reschedule Sam's personal task
         self.assertEqual(
             (await self.client.delete(f"/api/tasks/{task_id}", headers={"X-Remote-User-Name": "alex"})).status,
             403,
@@ -1728,6 +1728,8 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
             ).status,
             403,
         )
+
+        # 3. Any parent CAN mark Sam's personal task done -> Sam gets notified, Alex still cannot delete or reopen; Sam can delete
         self.assertEqual(
             (
                 await self.client.post(
@@ -1736,20 +1738,12 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
                     json={"action": "done"},
                 )
             ).status,
-            403,
-        )
-
-        # 3. Sam marks it done -> Alex still cannot delete or reopen; Sam can delete
-        self.assertEqual(
-            (
-                await self.client.post(
-                    f"/api/tasks/{task_id}/action",
-                    headers={"X-Remote-User-Name": "sam"},
-                    json={"action": "done"},
-                )
-            ).status,
             200,
         )
+        notifs = (await (await self.client.get("/api/notifications")).json())["notifications"]
+        done_notif = next(n for n in notifs if n["kind"] == "status_update" and n["task_id"] == task_id)
+        self.assertEqual(done_notif["member_id"], sam["id"])
+        self.assertIn("completed", done_notif["message"].lower())
         self.assertEqual(
             (await self.client.delete(f"/api/tasks/{task_id}", headers={"X-Remote-User-Name": "alex"})).status,
             403,

@@ -1147,9 +1147,7 @@ function renderTaskCard(task) {
     if (task.status === "reschedule_requested" && canApproveReschedule) {
       actions.push(`<button class="btn btn-success btn-sm" data-task-action="accept_reschedule" data-task-id="${task.id}">Approve new time</button>`);
     }
-    if (isAssignee) {
-      actions.push(`<button class="btn btn-primary btn-sm" data-task-action="done" data-task-id="${task.id}">Done</button>`);
-    }
+    actions.push(`<button class="btn btn-primary btn-sm" data-task-action="done" data-task-id="${task.id}">Done</button>`);
     if (isParticipant) {
       actions.push(`<button class="btn btn-warn btn-sm" data-open-panel="reschedule" data-task-id="${task.id}">${canSetAnytimeDirect ? "Set time" : "Reschedule"}</button>`);
     }
