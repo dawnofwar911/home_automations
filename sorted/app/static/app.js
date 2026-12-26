@@ -1131,12 +1131,15 @@ function renderTaskCard(task) {
     statusCallout = `<div class="task-decline-note"><strong>${escapeHtml(task.assigned_to_name)} can't do this one</strong>${task.status_note ? ` — "${escapeHtml(task.status_note)}"` : ""}</div>`;
   }
 
+  const isParticipant = isCreator || isAssignee;
   const canSetAnytimeDirect = !task.due_at && (!isShared || isAssignee);
 
   const actions = [];
   if (isDone) {
-    actions.push(`<button class="btn btn-secondary btn-sm" data-task-action="reopen" data-task-id="${task.id}">Reopen</button>`);
-    actions.push(`<button class="btn btn-ghost btn-sm" data-delete-task="${task.id}">Delete</button>`);
+    if (isParticipant) {
+      actions.push(`<button class="btn btn-secondary btn-sm" data-task-action="reopen" data-task-id="${task.id}">Reopen</button>`);
+      actions.push(`<button class="btn btn-ghost btn-sm" data-delete-task="${task.id}">Delete</button>`);
+    }
   } else {
     if (isAssignee && task.status === "pending") {
       actions.push(`<button class="btn btn-success btn-sm" data-task-action="accept" data-task-id="${task.id}">Accept</button>`);
@@ -1147,15 +1150,19 @@ function renderTaskCard(task) {
     if (isAssignee) {
       actions.push(`<button class="btn btn-primary btn-sm" data-task-action="done" data-task-id="${task.id}">Done</button>`);
     }
-    actions.push(`<button class="btn btn-warn btn-sm" data-open-panel="reschedule" data-task-id="${task.id}">${canSetAnytimeDirect ? "Set time" : "Reschedule"}</button>`);
+    if (isParticipant) {
+      actions.push(`<button class="btn btn-warn btn-sm" data-open-panel="reschedule" data-task-id="${task.id}">${canSetAnytimeDirect ? "Set time" : "Reschedule"}</button>`);
+    }
     if (isAssignee && task.status !== "declined") {
       actions.push(`<button class="btn btn-danger btn-sm" data-open-panel="decline" data-task-id="${task.id}">Can't do it</button>`);
     }
     if (task.status === "declined" && !isAssignee) {
       actions.push(`<button class="btn btn-success btn-sm" data-take-back="${task.id}">I'll do it</button>`);
     }
-    actions.push(`<button class="btn btn-secondary btn-sm" data-open-panel="edit" data-task-id="${task.id}">Edit</button>`);
-    if (!isShared || isCreator) {
+    if (isParticipant) {
+      actions.push(`<button class="btn btn-secondary btn-sm" data-open-panel="edit" data-task-id="${task.id}">Edit</button>`);
+    }
+    if (isCreator) {
       actions.push(`<button class="btn btn-ghost btn-sm" data-delete-task="${task.id}">Delete</button>`);
     }
   }

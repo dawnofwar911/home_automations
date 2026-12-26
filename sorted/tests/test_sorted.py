@@ -367,17 +367,22 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notifs[0]["member_id"], sam["id"])
         self.assertIn("took over", notifs[0]["message"].lower())
 
-        # 6. Once Done, either parent can delete the task
+        # 6. Once Alex took over (created_by=alex, assigned_to=alex) and marked Done, Sam cannot delete Alex's task; Alex can
         await self.client.post(
             f"/api/tasks/{task_id}/action",
             headers={"X-Remote-User-Name": "alex"},
             json={"action": "done"},
         )
-        del_done = await self.client.delete(
+        del_blocked_other = await self.client.delete(
             f"/api/tasks/{task_id}",
             headers={"X-Remote-User-Name": "sam"},
         )
-        self.assertEqual(del_done.status, 200)
+        self.assertEqual(del_blocked_other.status, 403)
+        del_done_owner = await self.client.delete(
+            f"/api/tasks/{task_id}",
+            headers={"X-Remote-User-Name": "alex"},
+        )
+        self.assertEqual(del_done_owner.status, 200)
 
     async def test_parse_fallback_self_assignment(self) -> None:
         alex, sam = self._seed_two_parents()
@@ -1685,6 +1690,107 @@ class SortedTests(unittest.IsolatedAsyncioTestCase):
         notifs2 = (await (await self.client.get("/api/notifications")).json())["notifications"]
         upd = next(n for n in notifs2 if n["kind"] == "task_updated" and n["task_id"] == task_id2)
         self.assertEqual(upd["member_id"], alex["id"])
+
+    async def test_cannot_delete_edit_or_act_on_other_parents_personal_task(self) -> None:
+        alex, sam = self._seed_two_parents()
+
+        # 1. Sam creates a personal task (created_by=Sam, assigned_to=Sam)
+        create_resp = await self.client.post(
+            "/api/tasks",
+            headers={"X-Remote-User-Name": "sam"},
+            json={"title": "Sam personal errand", "assigned_to": sam["id"]},
+        )
+        self.assertEqual(create_resp.status, 201)
+        task_id = (await create_resp.json())["task"]["id"]
+
+        # 2. Alex cannot delete, edit, reschedule, or complete Sam's personal task
+        self.assertEqual(
+            (await self.client.delete(f"/api/tasks/{task_id}", headers={"X-Remote-User-Name": "alex"})).status,
+            403,
+        )
+        self.assertEqual(
+            (
+                await self.client.patch(
+                    f"/api/tasks/{task_id}",
+                    headers={"X-Remote-User-Name": "alex"},
+                    json={"title": "Hijacked"},
+                )
+            ).status,
+            403,
+        )
+        self.assertEqual(
+            (
+                await self.client.post(
+                    f"/api/tasks/{task_id}/action",
+                    headers={"X-Remote-User-Name": "alex"},
+                    json={"action": "propose_reschedule", "proposed_due_at": "2026-12-27T10:00"},
+                )
+            ).status,
+            403,
+        )
+        self.assertEqual(
+            (
+                await self.client.post(
+                    f"/api/tasks/{task_id}/action",
+                    headers={"X-Remote-User-Name": "alex"},
+                    json={"action": "done"},
+                )
+            ).status,
+            403,
+        )
+
+        # 3. Sam marks it done -> Alex still cannot delete or reopen; Sam can delete
+        self.assertEqual(
+            (
+                await self.client.post(
+                    f"/api/tasks/{task_id}/action",
+                    headers={"X-Remote-User-Name": "sam"},
+                    json={"action": "done"},
+                )
+            ).status,
+            200,
+        )
+        self.assertEqual(
+            (await self.client.delete(f"/api/tasks/{task_id}", headers={"X-Remote-User-Name": "alex"})).status,
+            403,
+        )
+        self.assertEqual(
+            (
+                await self.client.post(
+                    f"/api/tasks/{task_id}/action",
+                    headers={"X-Remote-User-Name": "alex"},
+                    json={"action": "reopen"},
+                )
+            ).status,
+            403,
+        )
+        self.assertEqual(
+            (await self.client.delete(f"/api/tasks/{task_id}", headers={"X-Remote-User-Name": "sam"})).status,
+            200,
+        )
+
+        # 4. On a shared task (Alex -> Sam) marked done, either participant can delete it
+        shared_resp = await self.client.post(
+            "/api/tasks",
+            headers={"X-Remote-User-Name": "alex"},
+            json={"title": "Shared done task", "assigned_to": sam["id"]},
+        )
+        shared_id = (await shared_resp.json())["task"]["id"]
+        self.assertEqual(
+            (
+                await self.client.post(
+                    f"/api/tasks/{shared_id}/action",
+                    headers={"X-Remote-User-Name": "sam"},
+                    json={"action": "done"},
+                )
+            ).status,
+            200,
+        )
+        self.assertEqual(
+            (await self.client.delete(f"/api/tasks/{shared_id}", headers={"X-Remote-User-Name": "sam"})).status,
+            200,
+        )
+        self.assertNotEqual(alex["id"], sam["id"])
 
     def test_frontend_uses_only_relative_paths_for_ha_ingress(self) -> None:
         index_html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")

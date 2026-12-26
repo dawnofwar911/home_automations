@@ -266,6 +266,19 @@ async def handle_update_task(request: web.Request) -> web.Response:
         return web.json_response({"error": "Task not found."}, status=404)
 
     is_shared = existing["created_by"] != existing["assigned_to"]
+    if current:
+        is_participant = current["id"] in (existing["created_by"], existing["assigned_to"])
+        claiming_declined = (
+            existing["status"] == "declined"
+            and body.get("assigned_to") is not None
+            and int(body["assigned_to"]) == current["id"]
+        )
+        if not is_participant and not claiming_declined:
+            return web.json_response(
+                {"error": "Only a parent on this task can edit it."},
+                status=403,
+            )
+
     can_set_anytime_direct = bool(
         not existing["due_at"] and current and current["id"] == existing["assigned_to"]
     )
@@ -392,6 +405,11 @@ async def handle_task_action(request: web.Request) -> web.Response:
         return web.json_response({"error": "Task not found."}, status=404)
 
     is_shared = existing["created_by"] != existing["assigned_to"]
+    if actor and actor["id"] not in (existing["created_by"], existing["assigned_to"]):
+        return web.json_response(
+            {"error": "Only a parent on this task can update it."},
+            status=403,
+        )
     if is_shared and actor:
         if action in {"accept", "decline"} and actor["id"] != existing["assigned_to"]:
             return web.json_response(
@@ -500,16 +518,22 @@ async def handle_delete_task(request: web.Request) -> web.Response:
 
     current = _resolve_current_member(request, db, db.list_members())
     is_shared = existing["created_by"] != existing["assigned_to"]
-    if (
-        existing["status"] != "done"
-        and is_shared
-        and current
-        and current["id"] != existing["created_by"]
-    ):
-        return web.json_response(
-            {"error": "Only the parent who created this task can delete it while active — use 'Can't do it' instead."},
-            status=403,
-        )
+    if current:
+        if existing["status"] != "done" and current["id"] != existing["created_by"]:
+            msg = (
+                "Only the parent who created this task can delete it while active — use 'Can't do it' instead."
+                if is_shared and current["id"] == existing["assigned_to"]
+                else "Only the parent who created this task can delete it."
+            )
+            return web.json_response({"error": msg}, status=403)
+        if existing["status"] == "done" and current["id"] not in (
+            existing["created_by"],
+            existing["assigned_to"],
+        ):
+            return web.json_response(
+                {"error": "Only a parent on this task can delete it."},
+                status=403,
+            )
 
     db.mark_task_notifications_handled(task_id)
     assignee = db.get_member(existing["assigned_to"])
